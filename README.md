@@ -1,5 +1,10 @@
 # EKS Platform Template
 
+> **This repository is [Feedback Insights](https://github.com/SziNo/feedback-insights) on the EKS platform**, made from
+> [eks-platform-template](https://github.com/SziNo/eks-platform-template) on 2026-12-21. Work in progress: the app is in
+> `apps/` (phase A); the platform phases follow. Until the README is rewritten for this project (phase I), the text below
+> is the template's. The project's own documents: [docs/README.md](docs/README.md).
+
 A reusable, production-style **Amazon EKS platform** built with Terraform, designed as a **GitHub template repository**.
 Create a new repo from it, add your application, and deploy it to a ready platform.
 Built step by step as a learning and portfolio project, with a focus on **understanding AWS and Kubernetes permissions**.

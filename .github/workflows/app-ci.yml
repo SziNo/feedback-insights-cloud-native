@@ -1,0 +1,136 @@
+# The application's checks: the backend (against a real MySQL 9.7 and ElasticMQ), the frontend
+# and the container image. Copied from the app's own repository (SziNo/feedback-insights,
+# .github/workflows/ci.yml) with the jobs renamed app-*, so they cannot be mistaken for the
+# platform's jobs (terraform-pr.yml). The job names are required checks of the main ruleset
+# (scripts/github-setup.sh, REQUIRED_CHECKS): renaming one means updating that list too.
+# Its lint job is left out: terraform-pr.yml's workflow-lint already runs actionlint and zizmor.
+name: app-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+# No paths filter on purpose: a required check that does not run leaves a pull request
+# waiting for ever. The jobs take about two minutes.
+
+# No permissions by default; each job asks only for what it needs.
+permissions: {}
+
+# A new push to the same pull request cancels the run that is now outdated.
+concurrency:
+  group: app-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app-backend:
+    name: app-backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      # The same MySQL as production, as the brief's lessons ask: the tests that
+      # find real bugs run against a real database.
+      mysql:
+        image: mysql:9.7@sha256:2649e23cc0ddb47550b1d4159662390e43a2326a190ae40365479ef94bded9c0
+        env:
+          MYSQL_ROOT_PASSWORD: test-only-password
+          MYSQL_DATABASE: feedback_test
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u root -ptest-only-password --silent"
+          --health-interval 5s --health-timeout 3s --health-retries 30
+      # A real SQS-compatible queue for the queue behaviour tests (visibility,
+      # redelivery, the dead-letter queue). The tests create their own queues,
+      # so the image's default configuration is enough.
+      elasticmq:
+        image: softwaremill/elasticmq-native:1.7.1@sha256:e4580ab9ad1bd5cd37b4ba04911bc5ccc8cd2d9ab4de56ece65acee71c24e05c
+        ports:
+          - 9325:9324
+        options: >-
+          --health-cmd "wget -q -O /dev/null http://127.0.0.1:9324/?Action=ListQueues"
+          --health-interval 3s --health-timeout 3s --health-retries 30
+    defaults:
+      run:
+        working-directory: apps/api
+    env:
+      TEST_DATABASE_URL: mysql+pymysql://root:test-only-password@127.0.0.1:3307/feedback_test
+      TEST_SQS_ENDPOINT: http://127.0.0.1:9325
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+          # No cache: a cache written by one pull request could be read by
+          # another; the install is fast enough without it.
+          enable-cache: false
+      - name: Install (exactly the locked versions)
+        run: uv sync --frozen
+      - name: Ruff lint
+        run: uv run ruff check .
+      - name: Ruff format
+        run: uv run ruff format --check .
+      - name: Type check
+        run: uv run mypy
+      - name: Tests (against MySQL 9.7 and ElasticMQ)
+        run: uv run pytest
+
+  app-frontend:
+    name: app-frontend
+    runs-on: ubuntu-24.04
+    # The whole job takes about a minute. A hang must not hold a runner for
+    # long: in A8a a request loop kept Vitest running until it was killed.
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          # No cache, as in the backend job: a cache written by one pull
+          # request could be read by another. Off explicitly, so a later
+          # packageManager field in package.json cannot turn it on.
+          package-manager-cache: false
+      - name: Install (exactly the locked versions)
+        run: npm ci
+      - name: Lint (ESLint and Prettier)
+        run: npm run lint
+      - name: Type check
+        run: npm run typecheck
+      - name: Tests
+        # The tests take seconds; the request limit in src/test/setup.ts ends a
+        # request loop, and this stops anything else that hangs.
+        timeout-minutes: 2
+        run: npm test
+      - name: Build
+        run: npm run build
+      # The types are generated from apps/api/openapi.json, which a backend test
+      # keeps equal to the code. Generating them again must change nothing.
+      - name: API types match the OpenAPI document
+        run: |
+          npm run gen:api
+          git diff --exit-code -- src/api/schema.ts
+
+  app-image:
+    name: app-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --tag feedback-insights-api:ci apps/api
+      - name: Smoke test (read-only, UID 10001, JSON logs, graceful shutdown)
+        run: apps/api/scripts/smoke-test.sh feedback-insights-api:ci
