@@ -1,0 +1,71 @@
+[project]
+name = "feedback-insights"
+version = "0.1.0"
+description = "Feedback Insights backend: API, worker, migrations, digest (one image)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "fastapi>=0.168,<0.169",
+    "uvicorn>=0.58,<0.59",
+    "pydantic>=2.14,<3",
+    "pydantic-settings>=2.16,<3",
+    "sqlalchemy>=2.1,<2.2",
+    "pymysql>=1.2,<2",
+    # MySQL 9.x authenticates with caching_sha2_password only; PyMySQL needs
+    # this package for it (mysql_native_password was removed in 9.x).
+    "cryptography>=51",
+    "prometheus-client>=0.27,<0.28",
+    "alembic>=1.20,<1.21",
+    # argon2id password hashing (RFC 9106).
+    "argon2-cffi>=25.1,<26",
+    # SQS now, Bedrock in A6; credentials only from the default chain.
+    "boto3>=1.45,<2",
+]
+
+[project.scripts]
+feedback-insights = "feedback_insights.cli:main"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17,<0.18",
+    "mypy>=2.5,<3",
+    "pytest>=9.2,<10",
+    # The test client of Starlette; httpx2 replaces the deprecated httpx there.
+    "httpx2>=2.18,<3",
+    # Types for the SQS and Bedrock clients, so mypy --strict checks the boto3 calls.
+    "types-boto3[bedrock-runtime,sqs]>=1.44,<2",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+# E/F/W: errors; I: import order; UP: modern syntax; B: likely bugs; S: security;
+# N: naming; SIM: simpler code; RUF: ruff's own checks.
+select = ["E", "F", "W", "I", "UP", "B", "S", "N", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# assert is how pytest checks; test data may look like secrets.
+"tests/**" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+strict = true
+python_version = "3.14"
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "mysql: needs a real MySQL (TEST_DATABASE_URL)",
+    "sqs: needs a real ElasticMQ (TEST_SQS_ENDPOINT)",
+]
+# A SQLAlchemy warning is a bug here: in A7 the only sign that an isolation level
+# was silently ignored was such a warning, while every test passed.
+filterwarnings = ["error::sqlalchemy.exc.SAWarning"]

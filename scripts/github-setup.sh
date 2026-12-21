@@ -18,7 +18,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh" # log, warn, fail, require
 RULESET_NAME="protect-main"
 ENVIRONMENT="production"   # the gha-apply role trusts sub = repo:<owner>/<repo>:environment:production
 ACTIONS_APP_ID=15368       # the GitHub Actions app: required checks must come from it (not from any status API call)
-REQUIRED_CHECKS=(terraform-checks helm-charts workflow-lint terraform-plan) # job names in terraform-pr.yml
+REQUIRED_CHECKS=(terraform-checks helm-charts workflow-lint terraform-plan app-backend app-frontend app-image) # job names in terraform-pr.yml and app-ci.yml
 
 # ---------- Preconditions ----------
 require_tools gh jq git

@@ -1,0 +1,11 @@
+{
+  "overrides": [
+    {
+      "files": ["*.ts", "*.tsx", "*.js"],
+      "options": {
+        "plugins": ["prettier-plugin-tailwindcss"],
+        "tailwindStylesheet": "./src/index.css"
+      }
+    }
+  ]
+}

@@ -49,3 +49,20 @@ npm-debug.log*
 # ---------- OS ----------
 .DS_Store
 Thumbs.db
+
+# ---------- The application (apps/api, apps/frontend) ----------
+# Added with the app (phase A): the app repository's own ignores, the ones not covered above.
+.venv/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+# Database dumps may hold real customer data.
+*.sql.gz
+*.dump
+credentials*
+# Claude Code: personal, local settings
+.claude/settings.local.json
+# Deliberately NOT ignored: *.csv. apps/api/sample-data/ (the generated sample and its
+# ground truth) is part of the repository.

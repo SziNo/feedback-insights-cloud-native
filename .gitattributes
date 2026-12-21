@@ -1,0 +1,4 @@
+# The sample CSV files are compared byte for byte with a fresh generator run, and
+# broken.csv holds invalid UTF-8 on purpose: git must never touch their line ends
+# or treat them as text to normalise.
+apps/api/sample-data/*.csv -text diff
