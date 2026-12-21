@@ -17,7 +17,8 @@ NET="$PREFIX-net"
 PORT="${SMOKE_PORT:-18080}"
 WORKER_PORT="${SMOKE_WORKER_PORT:-18081}"
 ELASTICMQ_IMAGE="softwaremill/elasticmq-native:1.7.1@sha256:e4580ab9ad1bd5cd37b4ba04911bc5ccc8cd2d9ab4de56ece65acee71c24e05c"
-ELASTICMQ_CONF="$(cd "$(dirname "$0")/../../../compose" && pwd)/elasticmq.conf"
+# The queues (and the redrive policy) the worker checks at start; next to this script.
+ELASTICMQ_CONF="$(cd "$(dirname "$0")" && pwd)/elasticmq.conf"
 
 cleanup() {
   docker rm -f "$PREFIX-app" "$PREFIX-db" "$PREFIX-worker" "$PREFIX-mq" >/dev/null 2>&1 || true

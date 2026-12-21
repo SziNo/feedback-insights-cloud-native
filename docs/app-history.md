@@ -1,7 +1,8 @@
 # App history: where the application came from
 
 The application in `apps/` was not written in this repository. It was built first in its own repository,
-[feedback-insights](https://github.com/SziNo/feedback-insights), and copied here in phase A, unchanged.
+[feedback-insights](https://github.com/SziNo/feedback-insights), and copied here in phase A, with one
+fix (below).
 
 ## An experiment: the app was built by Claude Code
 
@@ -38,7 +39,11 @@ plain database columns, so the team can filter, search, follow trends and find t
 
 ## What changed on the way here
 
-Nothing in the code. The copy was made with `git archive` from the app repository's `main` (only tracked files), so
-`apps/` here is byte for byte that commit. The app's CI was copied as `.github/workflows/app-ci.yml` with its jobs
+The copy was made with `git archive` from the app repository's `main` (only tracked files), so `apps/` here started
+byte for byte as that commit. One thing broke on the way: the image smoke test (`apps/api/scripts/smoke-test.sh`)
+read the ElasticMQ queue config from the app repository's root folder `compose/`, which is not copied here (local
+development stays in the app repository). The first `app-image` run failed at once with
+`cd: scripts/../../../compose: No such file or directory`. The config now lives next to the script
+(`apps/api/scripts/elasticmq.conf`, the queues unchanged), and the script reads it from there. The app's CI was copied as `.github/workflows/app-ci.yml` with its jobs
 renamed `app-*`; its own lint job was left out, because the platform's `workflow-lint` already runs actionlint and
 zizmor. Changes to the app from now on are made here.

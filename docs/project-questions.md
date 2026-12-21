@@ -81,3 +81,15 @@ invalid UTF-8 on purpose. A line-end change on checkout would fail the test or "
 marks `apps/api/sample-data/*.csv` as `-text`, so git never touches them.
 
 </details>
+
+**2.5** The app's smoke test passed in its own repository, but `app-image` failed here at once. Why, and why did
+the `diff` of the file lists ("same files") not catch it?
+
+<details><summary>Answer</summary>
+
+The script reached outside `apps/`: `$(dirname "$0")/../../../compose` is the app repository's root folder
+`compose/`, which was not copied. The `diff` compared only the files under `apps/`, so it proved the copy was complete,
+not that nothing in `apps/` depends on a file outside it. A search for `../../..` in the scripts finds such paths. The
+config now sits next to the script.
+
+</details>

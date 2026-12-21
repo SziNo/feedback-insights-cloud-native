@@ -89,6 +89,9 @@ aws rds describe-orderable-db-instance-options --region eu-west-1 \
 - **The app's CI** as `.github/workflows/app-ci.yml`: three jobs, `app-backend` (against a real MySQL 9.7 and
   ElasticMQ), `app-frontend` (lint, types, tests, build, the OpenAPI type drift) and `app-image` (build and the smoke
   test: read-only, UID 10001, JSON logs, graceful shutdown).
+- **One fix in the app:** the smoke test read its ElasticMQ config from `../../../compose/`, the app repository's
+  root, which is not copied. The first `app-image` run failed in 15 seconds with
+  `cd: scripts/../../../compose: No such file or directory`. The config moved next to the script.
 - **The required checks:** `scripts/github-setup.sh` lists the three new jobs next to the platform's four; the
   ruleset is applied in phase B.
 - **`.gitattributes`** from the app: the sample CSV files are compared byte for byte with a fresh generator run, and
@@ -154,3 +157,31 @@ REQUIRED_CHECKS=(terraform-checks helm-charts workflow-lint terraform-plan app-b
 # or treat them as text to normalise.
 apps/api/sample-data/*.csv -text diff
 ```
+
+`apps/api/scripts/smoke-test.sh` (the changed lines)
+
+```bash
+# The queues (and the redrive policy) the worker checks at start; next to this script.
+ELASTICMQ_CONF="$(cd "$(dirname "$0")" && pwd)/elasticmq.conf"
+```
+
+`apps/api/scripts/elasticmq.conf` (the new header; the rest is the app repository's `compose/elasticmq.conf`)
+
+```text
+# ElasticMQ for the image smoke test (smoke-test.sh, next to this file): the two
+# queues Terraform creates on AWS. Moved here from the app repository's compose/
+# folder, which this repository does not have (local development stays there).
+include classpath("application.conf")
+
+# The host and port in the queue URLs ElasticMQ hands out; they match the worker's
+# SQS_QUEUE_URL. The worker itself connects through AWS_ENDPOINT_URL_SQS.
+node-address {
+  protocol = http
+  host = elasticmq
+  port = 9324
+  context-path = ""
+}
+```
+
+The first CI run: 5 green, `terraform-plan` skipped (no AWS yet), `app-image` red because of the path above; green after
+the fix.
