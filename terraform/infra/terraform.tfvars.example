@@ -1,0 +1,70 @@
+# Copy to terraform.tfvars (git-ignored) and set your own values:
+#   cp terraform.tfvars.example terraform.tfvars
+# project_name must be the same as in terraform/bootstrap/terraform.tfvars
+project_name = "my-project"
+# A short handle (not an e-mail): the Owner tag on every resource. The same in all three roots.
+owner        = "my-name"
+region       = "eu-west-1"
+
+# ---------- Network ----------
+vpc_cidr           = "10.0.0.0/16"
+az_count           = 3     # 2 or 3; production: 3
+single_nat_gateway = false # true = one shared NAT (cheaper, for dev); false = one per AZ (production)
+
+# ---------- EKS ----------
+kubernetes_version = "1.37" # aws eks describe-cluster-versions: use a STANDARD_SUPPORT version
+# Your public IP as /32: curl -s https://checkip.amazonaws.com  (203.0.113.10 is a documentation example IP)
+public_access_cidrs        = ["203.0.113.10/32"]
+cluster_log_types          = ["api", "audit", "authenticator"]
+cluster_log_retention_days = 7
+
+# System node group: platform components only (apps run on Karpenter nodes)
+system_node_group = {
+  # BOTTLEROCKET_x86_64 | BOTTLEROCKET_ARM_64 | AL2023_x86_64_STANDARD | AL2023_ARM_64_STANDARD
+  # The architecture must match the instance type: x86_64 -> t3.*, ARM_64 -> t4g.* (Graviton)
+  ami_type       = "BOTTLEROCKET_x86_64"
+  instance_types = ["t3.medium"] # 2 vCPU, 4 GiB; max 17 pods per node with the VPC CNI
+  min_size       = 2
+  desired_size   = 2
+  max_size       = 3
+  disk_size_gb   = 20 # container images (Bottlerocket: data volume /dev/xvdb)
+}
+
+# ---------- Cluster access (md 7) ----------
+# People only: the CI roles get no cluster access (terraform/platform is applied locally, notes phase 6).
+# Your own identity: aws sts get-caller-identity --query Arn --output text
+# SSO roles: arn:aws:iam::<account>:role/AWSReservedSSO_... (WITHOUT the aws-reserved/... path)
+cluster_admin_principal_arns = [
+  "arn:aws:iam::123456789012:user/my-user",
+]
+
+# Optional: team => IAM role with 'edit' rights only in its namespaces. Keep {} if there are no teams.
+namespace_editors = {}
+# namespace_editors = {
+#   team-a = {
+#     principal_arn = "arn:aws:iam::123456789012:role/team-a-developers"
+#     namespaces    = ["team-a"]
+#   }
+# }
+
+# ---------- ECR ----------
+# One repository per container image; the full name is <project_name>/<repository>
+ecr_repositories = ["backend", "frontend"]
+# false (production): destroy fails while a repository still has images, so images are never lost by accident.
+# true: destroy deletes repositories with their images (for short-lived test environments).
+ecr_force_delete = false
+
+# ---------- GitHub OIDC / CI (md 10) ----------
+# THIS repository (in a repo created from the template: the new repo, not the template), as GitHub writes it
+# into the `sub` claim of its OIDC tokens. The CI roles trust only tokens that start with it. Get it with:
+#   gh api repos/<owner>/<repo>/actions/oidc/customization/sub --jq '.sub_claim_prefix // "repo:<owner>/<repo>"'
+# Immutable subject (use_immutable_subject: true, the GitHub default for new repos): name@id, e.g.
+#   "repo:my-org@123456/my-repo@987654321"  (the ids do not change when the repo is renamed or recreated)
+# Without it, only the names: "repo:my-org/my-repo". apply-all.sh compares this value with GitHub.
+github_oidc_subject_prefix = "repo:my-org@123456/my-repo@987654321"
+github_environment         = "production"
+# Only ONE GitHub OIDC provider per account. Check: aws iam list-open-id-connect-providers
+# true = none yet, create it; false = it exists (e.g. from another project), look it up.
+create_github_oidc_provider = true
+# Output of terraform/bootstrap (terraform output -raw state_bucket_name), the same as in backend.hcl
+state_bucket_name = "<project>-tfstate-<account_id>-<region>"

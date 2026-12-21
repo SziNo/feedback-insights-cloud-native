@@ -1,0 +1,68 @@
+# Copy to terraform.tfvars (git-ignored) and set your own values:
+#   cp terraform.tfvars.example terraform.tfvars
+# project_name and region: the same as in terraform/infra/
+project_name = "my-project"
+# A short handle (not an e-mail): the Owner tag on every resource. The same in all three roots.
+owner        = "my-name"
+region       = "eu-west-1"
+# terraform/infra/: terraform output -raw cluster_name
+cluster_name = "my-project-eks"
+
+# ---------- AWS Load Balancer Controller ----------
+# helm repo add eks https://aws.github.io/eks-charts && helm search repo eks/aws-load-balancer-controller
+# When you change it, download modules/lb-controller/iam_policy.json for the matching APP version too.
+lb_controller_chart_version = "3.7.1"
+
+# ---------- Karpenter ----------
+# true: Karpenter launches the app nodes (production pattern).
+# false: only the system managed node group (simpler projects; apps then run on the system nodes).
+enable_karpenter = true
+# gh release view --repo aws/karpenter-provider-aws --json tagName --jq .tagName   (without the v)
+# When you change it, compare modules/karpenter/controller.tf with that version's CloudFormation template.
+karpenter_chart_version = "1.15.4"
+
+karpenter_node_pool = {
+  ami_alias           = "bottlerocket@latest"   # production: pin a version, e.g. "bottlerocket@v1.x.y"
+  data_volume_size_gb = 20                      # Bottlerocket data volume (/dev/xvdb): container images
+  capacity_types      = ["spot", "on-demand"]   # spot is much cheaper; on-demand is the fallback
+  instance_categories = ["c", "m", "t"]         # compute, general purpose, burstable
+  cpu_limit           = 16                      # max vCPUs of ALL Karpenter nodes together (cost ceiling)
+  memory_limit_gi     = 64                      # max memory of ALL Karpenter nodes together
+}
+
+# ---------- Gateway API (Envoy Gateway) ----------
+# gh release view --repo envoyproxy/gateway --json tagName --jq .tagName   (WITH the v)
+envoy_gateway_chart_version = "v1.10.1"
+
+gateway = {
+  name   = "public"
+  scheme = "internet-facing" # internet-facing: public NLB (public subnets); internal: only inside the VPC
+}
+
+# ---------- Observability (phase 8) ----------
+# true: Prometheus + Grafana + Alertmanager, Loki and Alloy (namespace monitoring), on Karpenter nodes.
+# Needs enable_karpenter = true. Grafana: kubectl port-forward (see the README), no public endpoint.
+enable_observability = false
+
+# helm search repo prometheus-community/kube-prometheus-stack | grafana/loki | grafana/alloy
+observability = {
+  kube_prometheus_stack_chart_version = "96.2.2"
+  loki_chart_version                  = "7.7.0"
+  alloy_chart_version                 = "1.17.0"
+  retention_days                      = 2  # metrics and logs older than this are deleted
+  prometheus_volume_gi                = 10 # gp3 EBS volume of Prometheus
+  loki_volume_gi                      = 10 # gp3 EBS volume of Loki
+}
+
+# ---------- GitOps (phase 9) ----------
+# true: Argo CD (namespace argocd), on Karpenter nodes. It deploys the PROJECT's applications from git;
+# the platform itself stays in Terraform. Needs enable_karpenter = true. UI: kubectl port-forward (see the README).
+enable_gitops = false
+
+# helm search repo argo/argo-cd
+gitops = {
+  argo_cd_chart_version = "10.20.12"
+  repo_url              = "https://github.com/my-org/my-repo.git" # YOUR repo, public (https://)
+  revision              = "main"                                  # the branch Argo CD follows
+  path                  = "k8s/apps"                              # one Application manifest per app in here
+}

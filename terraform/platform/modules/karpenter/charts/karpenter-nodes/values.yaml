@@ -1,0 +1,13 @@
+# Every value comes from Terraform (modules/karpenter/helm.tf). Empty here on purpose: the templates use
+# `required`, so a missing value fails the install with a clear message instead of a half-configured node class.
+clusterName: ""
+nodeRoleName: ""
+amiAlias: ""
+dataVolumeSize: ""
+# Extra tags on the instances (Project, Owner); optional, so no `required` in the template
+tags: {}
+nodePool:
+  capacityTypes: []
+  instanceCategories: []
+  cpuLimit: ""
+  memoryLimit: ""
