@@ -4018,3 +4018,425 @@ version of the `| tail` lesson of the app's Claude Code experiment: a pipe hides
       run:
         shell: bash
 ```
+
+---
+
+## Phase F: the deploy
+
+### What was done
+
+- **A GitHub App, `szino-fi-deploy-bot`** (Szino made it in the browser): the identity that writes a new image tag
+  into git. Two rights only (Contents and Pull requests: write), installed on this repository only, no webhook. Its
+  ids are repository variables (`DEPLOY_BOT_APP_ID`, `DEPLOY_BOT_CLIENT_ID`, not secret), its private key the secret
+  `DEPLOY_BOT_PRIVATE_KEY`; the downloaded key file was deleted at once.
+- **`deploy-api.yml`**: on a merge that changes `apps/api`, the image to GHCR, then the bot's pull request with the
+  new tag, merged by auto-merge when the checks are green. Argo CD does the rest.
+- **`deploy-frontend.yml`**: on a merge that changes `apps/frontend`, in the `production` environment: build, S3,
+  CloudFront.
+- **`github-setup.sh`**: squash merges only, auto-merge allowed, branches deleted after the merge.
+- **Dependabot**: the app's Python (uv) and npm packages, its base images, and the `app` Terraform root.
+
+### How a backend change reaches the cluster
+
+```text
+a pull request changing apps/api, merged
+  └─ deploy-api / image   build, push ghcr.io/szino/feedback-insights-cloud-native/api:<sha>   (GITHUB_TOKEN)
+  └─ deploy-api / bump    the bot: branch deploy/api-<sha>, newTag = <sha> in both kustomizations,
+                          a pull request, auto-merge                                         (the App's token)
+       └─ the 7 required checks run on it -> green -> the ruleset merges it
+            └─ Argo CD sees the commit: wave -2 (secrets), -1 (the migration), 0 (api, worker roll over)
+```
+
+Nobody and nothing outside the cluster holds a right on the cluster. The CI's whole part is two things: an image in a
+registry, and a commit in git. Rolling back is the same path backwards: `git revert` of the bot's commit (a pull
+request), and Argo CD deploys the previous tag.
+
+### Decisions
+
+| Decision                    | Chosen                                                                                                   | Rejected, and why                                                                                                                                                                                                 |
+| --------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Who writes the tag into git | **a GitHub App** (the bot), a pull request with auto-merge                                               | `GITHUB_TOKEN` (its pull request starts no workflow: the required checks never run); Szino's personal token (long-lived, his name on every deploy, stops silently when it expires); by hand (no automatic deploy) |
+| Through a pull request      | yes, the same ruleset as for people                                                                      | a ruleset bypass for the bot (a token that can push to main unchecked is the most valuable thing to steal)                                                                                                        |
+| The token                   | `create-github-app-token`, narrowed to this repository and the two rights                                | the App's private key used directly (a key is forever, a token is one hour and revoked at the end of the job)                                                                                                     |
+| The registry login          | the workflow's `GITHUB_TOKEN` with `packages: write`                                                     | an AWS role (ECR): none needed on GHCR                                                                                                                                                                            |
+| Docker in the workflow      | the runner's `docker` command                                                                            | the `docker/*` actions (three more third-party actions to pin and trust for four commands)                                                                                                                        |
+| Two deploys close together  | `concurrency` cancels the older run; the bump closes older open deploy pull requests                     | both pull requests open (the second conflicts on the same line once the first is merged)                                                                                                                          |
+| The frontend's caching      | `assets/` a year (`immutable`, hashed names), the rest `no-cache`, then an invalidation of `/index.html` | one rule for all (either stale pages or every asset fetched again)                                                                                                                                                |
+| The frontend's approval     | the `production` environment: Szino approves                                                             | none (the role can change what every visitor loads)                                                                                                                                                               |
+
+**The first deploy happens at the merge of this phase.** `deploy-api.yml` runs on a change of itself too, so the merge
+of this pull request builds the first image and opens the first deploy pull request, before any AWS exists. Argo CD is
+not running yet, which is fine: git is ready for phase H.
+
+**The package's visibility.** A new GHCR package may start private. The cluster pulls without credentials, so it must
+be public: checked after the first build (`gh api user/packages/container/feedback-insights-cloud-native%2Fapi --jq
+.visibility`), and if needed changed once in the browser (the package's settings, "Change visibility").
+
+### What the AI part needs here
+
+Nothing new, on purpose: a new model or prompt is a code change in `apps/api`, and it goes the same way as any other.
+The model's id is not in the manifests (it comes from Terraform through the Secret `config`), so a deploy cannot
+point the worker at a model its role does not allow.
+
+### How to check it
+
+```bash
+gh api "repos/SziNo/feedback-insights-cloud-native" --jq '{allow_auto_merge, delete_branch_on_merge}'
+gh run list --workflow deploy-api.yml --limit 3
+gh pr list --search "head:deploy/api-"                # the bot's pull request, auto-merge on
+git log -3 --format='%h %an %s' -- k8s/apps/feedback-insights/kustomization.yaml
+```
+
+### The code, with its comments
+
+`.github/workflows/deploy-api.yml`
+
+```yaml
+# The backend's deploy, the GitOps way: this workflow never touches the cluster.
+#
+#   a merge into main that changes apps/api
+#     -> image: build it, push it to GHCR as ghcr.io/<owner>/<repo>/api:<commit SHA>
+#     -> bump:  the deploy bot (a GitHub App) opens a pull request that writes the SHA into the two kustomizations
+#               (k8s/apps/feedback-insights, k8s/jobs/create-admin) and turns on auto-merge
+#     -> the 7 required checks run on it, the ruleset merges it, Argo CD sees the new tag in git and syncs:
+#        the migration (a Sync hook), then the api and the worker roll over to the new image.
+#
+# Why a GitHub App and not the workflow's own GITHUB_TOKEN: main takes only pull requests with green checks, and a
+# pull request opened with GITHUB_TOKEN starts no workflow (GitHub's guard against loops), so the checks would never
+# run and it would wait for ever. The App's token is a different identity: its pull request runs the checks.
+# The bot's pull request changes only k8s/, so it starts no new image build: no loop.
+name: deploy-api
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/api/**
+      - .github/workflows/deploy-api.yml # a change of this workflow is tried at once
+  workflow_dispatch: # by hand: the first deploy of a fresh lab (gh workflow run deploy-api.yml)
+
+# No permissions by default; each job asks only for what it needs.
+permissions: {}
+
+# One deploy at a time, the newest wins: an older run still in progress is cancelled. Its image may be pushed, but
+# only the newest SHA gets a pull request (and the bump job closes older open ones).
+concurrency:
+  group: deploy-api
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push to GHCR with GITHUB_TOKEN: no AWS role, no other secret
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tag = the commit SHA: a fixed tag, never latest, so git always says which image runs.
+      # If the tag already exists (a re-run of the same commit), nothing is built.
+      - name: Build and push
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # GHCR names must be lowercase (SziNo -> szino)
+          image="ghcr.io/${REPOSITORY,,}/api:$SHA"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+
+          if docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "Image $image already exists: nothing to build"
+            exit 0
+          fi
+
+          # The source label links the package to this repository (its page shows the repository, and the
+          # repository's Actions may push to it). --pull: always the newest base image.
+          docker build --pull \
+            --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --tag "$image" apps/api
+          docker push "$image"
+          echo "### Pushed \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
+  bump:
+    name: bump
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {} # everything below is done with the deploy bot's own token, not GITHUB_TOKEN
+    steps:
+      # A token of the deploy bot: valid for an hour, for THIS repository only, and narrowed to the two rights the
+      # bump needs (the App itself has no more either). It is revoked at the end of the job.
+      - name: Deploy bot token
+        id: bot
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.DEPLOY_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.DEPLOY_BOT_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write # a branch and a commit
+          permission-pull-requests: write # the pull request and its auto-merge
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main # the newest main, not the commit that started the run: the bump goes on top of it
+          token: ${{ steps.bot.outputs.token }}
+          persist-credentials: false # the token is given to git push below, not left in .git/config
+
+      - name: Write the new tag
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          # yq (on the runner) edits the YAML in place and keeps the comments
+          for file in k8s/apps/feedback-insights/kustomization.yaml k8s/jobs/create-admin/kustomization.yaml; do
+            yq -i '(.images[] | select(.name == "api")).newTag = strenv(SHA)' "$file"
+            grep -n "newTag:" "$file"
+          done
+          if git diff --quiet; then
+            echo "The tag is already $SHA: nothing to deploy"
+            echo "unchanged=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Open the pull request, auto-merge
+        if: env.unchanged != 'true'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          BOT_SLUG: ${{ steps.bot.outputs.app-slug }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          short=${SHA:0:7}
+          branch="deploy/api-$short"
+
+          # Older deploy pull requests still open (a previous run not merged yet): closed, this one replaces them.
+          # Otherwise they would conflict on the same line once this one is merged.
+          gh pr list --repo "$REPOSITORY" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("deploy/api-")) | .number' \
+            | while read -r number; do
+                gh pr close "$number" --repo "$REPOSITORY" --delete-branch --comment "Replaced by the deploy of $short."
+              done
+
+          # The commit's author: the bot's own account (<id>+<slug>[bot]), so git log shows who changed the tag
+          bot_id=$(gh api "users/${BOT_SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${BOT_SLUG}[bot]"
+          git config user.email "${bot_id}+${BOT_SLUG}[bot]@users.noreply.github.com"
+
+          git switch -c "$branch"
+          git commit -am "deploy: api $short"
+          # The token only for this push, through a header (as actions/checkout does), never in .git/config
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "$branch"
+
+          url=$(gh pr create --repo "$REPOSITORY" --base main --head "$branch" \
+            --title "deploy: api $short" \
+            --body "Image \`$IMAGE\` (built from $SHA). Merged by auto-merge once the required checks are green; Argo CD then deploys it.")
+          gh pr merge "$url" --auto --squash --delete-branch
+          echo "### Deploy pull request: $url" >> "$GITHUB_STEP_SUMMARY"
+```
+
+`.github/workflows/deploy-frontend.yml`
+
+```yaml
+# The frontend's deploy: build the React app, upload it to the S3 bucket, tell CloudFront to fetch the new index.html.
+# Not GitOps: static files in a bucket are not a Kubernetes object, so Argo CD has nothing to do with them.
+# In the `production` environment: Szino approves every run, only main may run it, and only its jobs read the
+# frontend role, the bucket and the distribution (set by scripts/github-ci-secrets.sh after terraform/app's apply).
+name: deploy-frontend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/frontend/**
+      - .github/workflows/deploy-frontend.yml
+  workflow_dispatch: # by hand: the first deploy of a fresh lab (gh workflow run deploy-frontend.yml)
+
+permissions: {}
+
+concurrency:
+  group: deploy-frontend
+  cancel-in-progress: false # an upload is never cut in half: the next one waits
+
+jobs:
+  frontend:
+    name: frontend
+    # Off until the lab is built and its values are in GitHub (scripts/github-ci-secrets.sh sets CI_AWS_ENABLED)
+    if: vars.CI_AWS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production # the approval; and the OIDC sub ends with :environment:production (the role's trust)
+    permissions:
+      contents: read
+      id-token: write # the OIDC token for AWS
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      # The same commands as app-ci's frontend job: the checks passed there, this only builds.
+      - name: Build
+        working-directory: apps/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_FRONTEND_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-frontend-${{ github.run_id }} # shows up in CloudTrail
+          mask-aws-account-id: true
+
+      # Two uploads, two cache rules:
+      #   assets/  the hashed files (index-3f9a1c.js): a new build has new names, so a browser may keep them a year
+      #   the rest index.html and the like: always asked again, so a new build is seen at once
+      # --delete: files of an older build go; the assets last, so the new index.html never points at a deleted file.
+      - name: Upload to S3
+        env:
+          BUCKET: ${{ secrets.FRONTEND_BUCKET }}
+        run: |
+          aws s3 sync apps/frontend/dist/assets "s3://$BUCKET/assets" \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 sync apps/frontend/dist "s3://$BUCKET" --exclude "assets/*" --delete \
+            --cache-control "no-cache"
+          aws s3 sync apps/frontend/dist/assets "s3://$BUCKET/assets" --delete \
+            --cache-control "public, max-age=31536000, immutable"
+
+      # The edge locations may hold the old index.html for a while: drop it, and wait until they did.
+      - name: Refresh CloudFront
+        env:
+          DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          id=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/index.html" "/" \
+            --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION" --id "$id"
+          echo "### Frontend deployed (invalidation $id)" >> "$GITHUB_STEP_SUMMARY"
+```
+
+`.github/dependabot.yml`
+
+```yaml
+# Dependabot: opens pull requests when a dependency has a newer version.
+# Docs: https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+#
+# NOT covered here: Helm chart versions (LB controller, Karpenter, Envoy Gateway). They are in the
+# git-ignored terraform.tfvars, so check them by hand: helm search repo / helm show chart.
+version: 2
+
+updates:
+  # GitHub Actions: the workflows pin every action to a full commit SHA with the version in a comment,
+  # e.g. actions/checkout@<sha> # v5.0.0. Dependabot updates the SHA and the comment together.
+  - package-ecosystem: github-actions
+    directory: / # means .github/workflows/
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7 # wait a week after a release (a hijacked release is usually pulled by then)
+    groups:
+      github-actions: # all action updates in ONE pull request
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  # Terraform providers: updates the .terraform.lock.hcl of each ROOT.
+  # Modules are not listed: they only set a minimum (>= 6.0), the roots pin the version.
+  - package-ecosystem: terraform
+    directories:
+      - /terraform/bootstrap
+      - /terraform/infra
+      - /terraform/platform
+      - /terraform/account
+      - /terraform/app # the project's own root (RDS, SQS, CloudFront, External Secrets)
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      terraform-providers: # aws, helm, kubernetes in ONE pull request
+        patterns: ["*"]
+    commit-message:
+      prefix: terraform
+
+  # The app's base image (apps/api/Dockerfile: the Python and uv images, pinned by digest).
+  # A merged update changes apps/api: deploy-api.yml builds and deploys it like any other change.
+  - package-ecosystem: docker
+    directories:
+      - /apps/api
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: api
+
+  # The backend's Python packages (apps/api/uv.lock). Minor and patch updates in one pull request; a major one
+  # gets its own (it may break the code, and app-backend's tests should say so on its own pull request).
+  - package-ecosystem: uv
+    directory: /apps/api
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: api
+
+  # The frontend's npm packages (apps/frontend/package-lock.json), grouped the same way. A change of the API's types
+  # is not here: schema.ts is generated from the backend (app-frontend checks the drift).
+  - package-ecosystem: npm
+    directory: /apps/frontend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: frontend
+```
+
+`scripts/github-setup.sh` (the new step)
+
+```bash
+log "Merging: squash only, auto-merge allowed, the branch deleted after the merge"
+# Auto-merge: the deploy bot's pull request (deploy-api.yml) merges itself once the required checks are green.
+# The ruleset still decides WHEN: auto-merge only waits for it, it cannot skip a check.
+gh api -X PATCH "repos/$REPO" --silent \
+  -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false \
+  -F allow_auto_merge=true -F delete_branch_on_merge=true
+```

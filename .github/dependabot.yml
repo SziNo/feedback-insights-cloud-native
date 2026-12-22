@@ -31,6 +31,7 @@ updates:
       - /terraform/infra
       - /terraform/platform
       - /terraform/account
+      - /terraform/app # the project's own root (RDS, SQS, CloudFront, External Secrets)
     schedule:
       interval: weekly
       day: monday
@@ -44,11 +45,51 @@ updates:
     commit-message:
       prefix: terraform
 
-  # Container images: add this when the project has a Dockerfile (apps/ is empty in the template).
-  # - package-ecosystem: docker
-  #   directories:
-  #     - /apps/<app>
-  #   schedule:
-  #     interval: weekly
-  #   cooldown:
-  #     default-days: 7
+  # The app's base image (apps/api/Dockerfile: the Python and uv images, pinned by digest).
+  # A merged update changes apps/api: deploy-api.yml builds and deploys it like any other change.
+  - package-ecosystem: docker
+    directories:
+      - /apps/api
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: api
+
+  # The backend's Python packages (apps/api/uv.lock). Minor and patch updates in one pull request; a major one
+  # gets its own (it may break the code, and app-backend's tests should say so on its own pull request).
+  - package-ecosystem: uv
+    directory: /apps/api
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: api
+
+  # The frontend's npm packages (apps/frontend/package-lock.json), grouped the same way. A change of the API's types
+  # is not here: schema.ts is generated from the backend (app-frontend checks the drift).
+  - package-ecosystem: npm
+    directory: /apps/frontend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: frontend
