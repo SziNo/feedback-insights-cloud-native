@@ -1,0 +1,23 @@
+# The api's number of pods: from 2 (one may go away while the other answers) to 6, on CPU.
+# More pods than the nodes hold -> pending pods -> Karpenter starts a node (the load test of phase H).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 2
+  maxReplicas: 6 # a ceiling for a lab: 6 x 200m CPU fits in two medium nodes
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70 # of the request (200m): above 140m on average, one more pod
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300 # 5 minutes of low load before a pod goes: no flapping after a burst

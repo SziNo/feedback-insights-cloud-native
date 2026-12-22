@@ -46,3 +46,8 @@ spec:
         managedNamespaceMetadata:
           labels:
             gateway-access: "true"
+            # Every project namespace enforces the "restricted" pod security standard: no root, no privilege
+            # escalation, no capabilities, a seccomp profile. A pod that asks for more is refused at creation
+            # (the platform's own namespaces are Terraform's, with their own levels).
+            pod-security.kubernetes.io/enforce: restricted
+            pod-security.kubernetes.io/warn: restricted

@@ -1,0 +1,71 @@
+# Creates the user "admin" with the password from Secrets Manager. Deletes itself 10 minutes after it finished.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-admin
+  labels:
+    app.kubernetes.io/part-of: feedback-insights
+spec:
+  backoffLimit: 0 # no retry: "exists already" or a bad password would only fail again
+  ttlSecondsAfterFinished: 600 # gone after 10 minutes: its logs can be read until then
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: create-admin
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: create-admin
+          image: api
+          # The app reads the password from stdin (--password-stdin), never from an argument: an argument would be
+          # visible to anyone who can list the processes. The shell only pipes the variable into it.
+          command: ["/bin/sh", "-c"]
+          args:
+            - printf '%s\n' "$ADMIN_PASSWORD" | exec feedback-insights create-admin --username admin --password-stdin
+          envFrom:
+            - secretRef:
+                name: db
+          env:
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: admin
+                  key: ADMIN_PASSWORD
+            - name: DB_TLS
+              value: "true"
+            - name: DB_TLS_CA_PATH
+              value: /etc/rds-ca/eu-west-1-bundle.pem
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 256Mi # argon2id hashing needs a little memory
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca # made by Argo CD with the app (k8s/apps/feedback-insights/kustomization.yaml)
