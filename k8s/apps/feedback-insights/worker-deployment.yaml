@@ -1,0 +1,100 @@
+# The worker: the outbox dispatcher (new items -> SQS), the tagging loop (SQS -> Bedrock -> the database) and the
+# dead-letter drain. Its health server listens on :8080 (/healthz, /readyz, /metrics), not reachable from outside.
+# Its AWS rights come from its ServiceAccount through Pod Identity (terraform/app/worker-iam.tf): no access key.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  labels:
+    app.kubernetes.io/name: worker
+spec:
+  # One worker: enough for the sample (4000 items), and every Bedrock call costs money. More workers are safe (the
+  # app fences a message by its attempt count), so this could become an HPA on the queue's length later.
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker
+  # No PodDisruptionBudget: with one replica, minAvailable 1 would block every node drain and consolidation.
+  # A worker that goes away loses nothing: its messages come back after the visibility timeout.
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker
+    spec:
+      serviceAccountName: worker # Pod Identity: SQS + bedrock:InvokeModel
+      automountServiceAccountToken: false # the Pod Identity agent mounts its own token; the Kubernetes API is not needed
+      nodeSelector:
+        node-role: apps
+      # The worker stops within 25 s of SIGTERM (its smoke test): it finishes the batch in hand.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: worker
+          image: api # the same image as the api (kustomization.yaml)
+          args: ["worker"]
+          ports:
+            - name: health
+              containerPort: 8080
+          # config: AWS_REGION, the queues' URLs, SQS_VISIBILITY_SECONDS, SQS_MAX_RECEIVES, BEDROCK_MODEL_ID. All from
+          # terraform/app (secrets.tf), the same values the queue and the role were made with: the worker checks
+          # SQS_MAX_RECEIVES against the queue's redrive policy at start and refuses to run if they differ.
+          envFrom:
+            - secretRef:
+                name: db
+            - secretRef:
+                name: config
+          env:
+            - name: DB_TLS
+              value: "true"
+            - name: DB_TLS_CA_PATH
+              value: /etc/rds-ca/eu-west-1-bundle.pem
+            - name: AI_PROVIDER # the real model (paid): the fake provider is for local runs only
+              value: bedrock
+            - name: LOG_LEVEL
+              value: INFO
+            # MASK_PII: the default (true) masks e-mails and phone numbers before a text goes to Bedrock.
+          resources:
+            requests:
+              cpu: 100m # mostly waiting for SQS and Bedrock
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          # Ready: the database answers and the provider has not failed 3 times in a row without a retry (the
+          # worker's /readyz turns 503 then). No Service: readiness only shows the state (kubectl get pods).
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 15
+            failureThreshold: 3
+          # Alive: the process and its loop answer; /healthz keeps answering while the database hangs.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 30
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca

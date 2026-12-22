@@ -1667,16 +1667,16 @@ output "external_secrets_role_arn" {
 `.github/workflows/terraform-pr.yml` (the changed step)
 
 ```yaml
-      # -backend=false: no state access needed for validate, so no AWS credentials either.
-      # app: the project's own root (RDS, SQS, CloudFront, the worker's role), validated like the template's.
-      - name: terraform validate (every root)
-        run: |
-          for root in bootstrap infra platform account app; do
-            echo "::group::terraform/$root"
-            terraform -chdir="terraform/$root" init -backend=false -input=false
-            terraform -chdir="terraform/$root" validate
-            echo "::endgroup::"
-          done
+# -backend=false: no state access needed for validate, so no AWS credentials either.
+# app: the project's own root (RDS, SQS, CloudFront, the worker's role), validated like the template's.
+- name: terraform validate (every root)
+  run: |
+    for root in bootstrap infra platform account app; do
+      echo "::group::terraform/$root"
+      terraform -chdir="terraform/$root" init -backend=false -input=false
+      terraform -chdir="terraform/$root" validate
+      echo "::endgroup::"
+    done
 ```
 
 ---
@@ -3006,3 +3006,978 @@ gateway_scheme() {
 ```
 
 `terraform/app/external-secrets.tf` and `charts/cluster-secret-store/templates/clustersecretstore.yaml`: only "two secrets" became "three secrets" in a comment.
+
+---
+
+## Phase E: the app's manifests (what Argo CD deploys)
+
+### What was done
+
+- **`k8s/apps/feedback-insights/`**: everything of the app that runs in the cluster. Argo CD deploys it (the
+  platform's ApplicationSet: one folder of `k8s/apps` = one Application = one namespace, `feedback-insights`).
+- **`k8s/jobs/create-admin/`**: the first admin, a one-off Job applied by hand in phase H.
+- **The platform:** every project namespace now enforces the `restricted` pod security standard (the ApplicationSet's
+  `managedNamespaceMetadata`).
+- **The CI** renders and checks the new folders with kubeconform, the CRDs (ExternalSecret, HTTPRoute) against a pinned
+  schema catalog.
+
+| File                     | What                                                                                          |
+| ------------------------ | --------------------------------------------------------------------------------------------- |
+| `kustomization.yaml`     | the list, the common label, the RDS CA ConfigMap, the image (GHCR, the tag written by the CI) |
+| `serviceaccounts.yaml`   | `api` (no AWS role), `worker` (Pod Identity: SQS + Bedrock), `jobs` (the database only)       |
+| `externalsecrets.yaml`   | three ExternalSecrets by fixed name: Secrets `db`, `config`, `admin`                          |
+| `migrate-job.yaml`       | Alembic on every sync, an Argo CD **Sync hook in wave -1**                                    |
+| `api-*.yaml`             | Deployment (no `replicas`), Service, HTTPRoute `/api`, HPA 2-6 on CPU, PDB                    |
+| `worker-deployment.yaml` | one worker, `AI_PROVIDER=bedrock`, no PDB                                                     |
+| `cronjob-*.yaml`         | `digest` (Mondays 06:00 UTC) and `cleanup` (nightly 03:30 UTC)                                |
+
+### How a sync runs
+
+Argo CD applies a sync in **waves** (`argocd.argoproj.io/sync-wave`), lowest first, and waits until a wave is healthy:
+
+| Wave | What                                                                    | Why first                                                      |
+| ---- | ----------------------------------------------------------------------- | -------------------------------------------------------------- |
+| -2   | ServiceAccounts, the three ExternalSecrets (-> Secrets), the RDS CA     | the migration needs the Secret `db` and the CA                 |
+| -1   | the `migrate` Job (a Sync hook, deleted before the next one is created) | the schema must be new before the new code starts              |
+| 0    | the api, the worker, the CronJobs, the HTTPRoute, the HPA, the PDB      | after a successful migration only; a failed one stops the sync |
+
+**Not PreSync.** A PreSync hook runs before every resource of the sync. On the very first sync the ExternalSecrets do
+not exist yet, so the Secret `db` would not exist and the migration pod would wait for it for ever. In the Sync phase
+the waves are kept, and the hook runs after the secrets.
+
+**In the helpdesk project** the deploy build ran the migration and then `kubectl apply`. Here nobody runs commands: the
+order is written into the manifests, and Argo CD keeps it on every sync, after every new image.
+
+### Decisions
+
+| Decision                        | Chosen                                                                        | Rejected, and why                                                                                                                                 |
+| ------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The migration                   | a Sync hook in wave -1, on every sync                                         | a PreSync hook (no Secret on the first sync); an init container in the api (every pod would migrate, and the worker would start on an old schema) |
+| The first admin                 | a one-off Job in `k8s/jobs/`, applied by hand                                 | a Job in `k8s/apps` (the app refuses an existing user, so it would fail on every sync after the first); the app changed to "create if missing"    |
+| The sample data                 | uploaded through the UI in phase H (the 10 MiB test of the whole chain)       | an import Job (the CSV is not in the image, and it would skip CloudFront, the VPC origin and Envoy)                                               |
+| The api's replicas              | none in the Deployment; the HPA (2-6, CPU 70%) owns them                      | `replicas: 2` (Argo CD would set it back on every sync, fighting the HPA)                                                                         |
+| The worker                      | 1 replica, no PDB                                                             | 2 replicas (double the idle cost; the queue keeps the work while one restarts); a PDB with one replica (it would block every drain)               |
+| The RDS CA bundle               | a ConfigMap from the file in git, a fixed name                                | in the image (the app's image stays cloud-neutral); a content-hash name (the one-off Job could not find it)                                       |
+| Pod security                    | `restricted` on every project namespace, set by the platform's ApplicationSet | a `Namespace` manifest in the folder (the template's rule: Argo CD creates the namespace, and git may not name a namespace)                       |
+| The trusted proxies (client IP) | the app's default (private and loopback ranges)                               | a CIDR list in git (the VPC's range would couple the app to the infra tfvars); checked live in phase H                                            |
+| CRDs in the CI                  | kubeconform with the datreeio CRD catalog, pinned to a commit                 | `-ignore-missing-schemas` (an ExternalSecret typo would pass)                                                                                     |
+
+### What the AI part needs here
+
+- **Only the worker** calls Bedrock: its ServiceAccount `worker` is the one Pod Identity knows (`terraform/app`). The
+  api runs with `AI_PROVIDER=bedrock` too, but only for the reprocessing estimate (the price of the worker's model):
+  its ServiceAccount has no AWS role, so a call from it would be refused.
+- **Every value that must match AWS** (the queue URLs, `SQS_MAX_RECEIVES`, the model) comes from the Secret `config`,
+  made by Terraform: no number in these manifests can drift from the queue or the role.
+- **`MASK_PII`** stays at its default (`true`): e-mails and phone numbers are masked before a text leaves for Bedrock.
+- **The worker's readiness** turns red after three provider errors in a row without a retry (the app's `/readyz`):
+  `kubectl get pods` shows a model problem without reading the logs.
+
+### Open points
+
+- **Phase F:** the CI writes the image tag into both kustomizations (`k8s/apps/feedback-insights` and
+  `k8s/jobs/create-admin`); until then `not-built-yet`, and the pods wait in `ImagePullBackOff`.
+- **Phase G:** ServiceMonitors for the api's and the worker's `/metrics`.
+- **Phase H:** the first sync before the app root exists (the ExternalSecrets fail, then succeed); the client IP; the
+  10 MiB upload (Envoy's and CloudFront's timeouts); Pod Identity with `automountServiceAccountToken: false`;
+  botocore's log level (the app's list, item 8).
+
+### How to check it
+
+```bash
+kubectl kustomize k8s/apps/feedback-insights | grep -c '^kind:'   # 16 objects
+kubectl kustomize k8s/jobs/create-admin | grep -n 'image:'         # the GHCR address with the tag
+kubectl kustomize k8s/apps/feedback-insights | grep -n 'sync-wave' # -2, -1: the order of a sync
+```
+
+### The code, with its comments
+
+`k8s/apps/feedback-insights/rds-ca/eu-west-1-bundle.pem` is AWS's public certificate bundle, downloaded, not written.
+
+`k8s/apps/feedback-insights/kustomization.yaml`
+
+```yaml
+# Feedback Insights on the platform: everything of the app that runs in the cluster. Argo CD deploys this folder
+# (the platform's ApplicationSet: k8s/apps/<folder> -> Application and namespace "feedback-insights").
+# NOT here, on purpose: the namespace (Argo CD creates it), anything cluster-wide (the External Secrets operator and
+# the ClusterSecretStore: terraform/app), and any value with the account id in it (they come from Secrets Manager).
+#
+# The order of a sync (argocd.argoproj.io/sync-wave, lowest first; Argo CD waits until a wave is healthy):
+#   -2  the ServiceAccounts, the ExternalSecrets (-> Secrets db, config, admin), the RDS CA ConfigMap
+#   -1  the migrate Job (a Sync hook): the schema first, with the secrets already there
+#    0  everything else: the api, the worker, the CronJobs
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# On every object, for kubectl get -l. Not on the selectors: a Deployment's selector cannot be changed later.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: feedback-insights
+    includeSelectors: false
+
+resources:
+  - serviceaccounts.yaml
+  - externalsecrets.yaml
+  - migrate-job.yaml
+  - api-deployment.yaml
+  - api-service.yaml
+  - api-httproute.yaml
+  - api-hpa.yaml
+  - api-pdb.yaml
+  - worker-deployment.yaml
+  - cronjob-digest.yaml
+  - cronjob-cleanup.yaml
+
+# The RDS certificate authorities of eu-west-1 (public certificates, no secret): the app verifies the database's
+# certificate with them (DB_TLS_CA_PATH). Not in the image: the app's image knows nothing about AWS.
+# Source: https://truststore.pki.rds.amazonaws.com/eu-west-1/eu-west-1-bundle.pem
+# A fixed name (no content hash): the one-off create-admin Job (k8s/jobs/create-admin) mounts it too, and that folder
+# cannot know the hash. A new bundle (rare) then needs a restart: kubectl -n feedback-insights rollout restart deploy.
+configMapGenerator:
+  - name: rds-ca
+    files:
+      - rds-ca/eu-west-1-bundle.pem
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        argocd.argoproj.io/sync-wave: "-2"
+
+# The one image of the app: the api, the worker, the migration and the CronJobs, each with its own command.
+# GHCR, not ECR: an ECR address starts with the account id, and this repository is public (notes: phase D).
+# newTag: the commit SHA the image was built from; the CI writes it here (phase F). Until the first build there is
+# no image, and the pods wait in ImagePullBackOff.
+images:
+  - name: api
+    newName: ghcr.io/szino/feedback-insights-cloud-native/api
+    newTag: not-built-yet
+```
+
+`k8s/apps/feedback-insights/serviceaccounts.yaml`
+
+```yaml
+# One ServiceAccount per kind of pod: what a pod may do in AWS hangs on its ServiceAccount (Pod Identity).
+# None of them may talk to the Kubernetes API: the app never does, so no token is mounted (automount false).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api # the api: no AWS role at all (it never calls SQS or Bedrock)
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: worker # Pod Identity: terraform/app/worker-iam.tf associates the role feedback-insights-worker with THIS name
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jobs # the migration, the CronJobs and the one-off create-admin Job: the database only, no AWS role
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+automountServiceAccountToken: false
+```
+
+`k8s/apps/feedback-insights/externalsecrets.yaml`
+
+```yaml
+# The app's three secrets, from AWS Secrets Manager into Kubernetes Secrets of the same short name.
+# The store (ClusterSecretStore aws-secrets-manager) and its AWS rights are Terraform's (terraform/app): here only
+# WHICH secret, by its fixed name. No ARN, no account id: this file is in a public repository.
+# dataFrom.extract: every key of the secret's JSON becomes a key of the Kubernetes Secret, and with envFrom an
+# environment variable of the same name (DB_HOST, SQS_QUEUE_URL, ...).
+# refreshInterval: a changed value reaches the Kubernetes Secret within an hour. The pods read their environment
+# only at start: after a rotation, restart them (kubectl rollout restart).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: db
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2" # before the migration (wave -1) needs it
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: aws-secrets-manager
+  target:
+    name: db # DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
+    creationPolicy: Owner # the Secret belongs to this ExternalSecret: deleted with it
+  dataFrom:
+    - extract:
+        key: feedback-insights/db
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: config
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: aws-secrets-manager
+  target:
+    name: config # AWS_REGION, SQS_QUEUE_URL, SQS_DLQ_URL, SQS_VISIBILITY_SECONDS, SQS_MAX_RECEIVES, BEDROCK_MODEL_ID
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: feedback-insights/config
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: admin
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: aws-secrets-manager
+  target:
+    name: admin # ADMIN_PASSWORD: read only by the one-off create-admin Job (k8s/jobs/create-admin)
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: feedback-insights/app
+```
+
+`k8s/apps/feedback-insights/migrate-job.yaml`
+
+```yaml
+# The database schema (Alembic), on EVERY sync, before the new code runs: an Argo CD Sync hook in wave -1.
+# Not a PreSync hook: PreSync runs before every resource of the sync, so on the first sync the Secret db (made by
+# an ExternalSecret in wave -2) would not exist yet and the Job would wait for ever. In the Sync phase the waves
+# are kept: the secrets (-2), this Job (-1), then the api and the worker (0) only after it succeeded.
+# In the helpdesk project the deploy build ran the migration before kubectl apply; here Argo CD orders it.
+# Safe to run every time: the app takes a MySQL lock (GET_LOCK), and a schema at the newest version is left alone.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "-1"
+    # The previous run's Job is deleted when the next sync creates a new one: its logs stay until then.
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2 # three tries: a database that is still starting gets a second chance
+  activeDeadlineSeconds: 600 # and the whole Job gives up after 10 minutes (a stuck lock, a wrong password)
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never # a failed try is a new pod (its logs stay): backoffLimit counts them
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: migrate
+          image: api
+          args: ["migrate"]
+          envFrom:
+            - secretRef:
+                name: db
+          env:
+            - name: DB_TLS
+              value: "true"
+            - name: DB_TLS_CA_PATH
+              value: /etc/rds-ca/eu-west-1-bundle.pem
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca
+```
+
+`k8s/apps/feedback-insights/api-deployment.yaml`
+
+```yaml
+# The API (FastAPI on :8080). The namespace enforces the "restricted" pod security standard (the platform's
+# ApplicationSet labels it): every field it asks for is marked (restricted), without them the pod is refused.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    app.kubernetes.io/name: api
+spec:
+  # No replicas: the HPA (api-hpa.yaml) owns the number. With a value here, Argo CD and the HPA would overwrite
+  # each other on every sync (the template's rule, k8s/apps/README.md).
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod first, then an old one goes: never fewer ready pods than the HPA asked for.
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+    spec:
+      serviceAccountName: api # no AWS role
+      automountServiceAccountToken: false # the app never talks to the Kubernetes API
+      # The Karpenter nodes: the two system nodes are full (the platform's rule).
+      nodeSelector:
+        node-role: apps
+      topologySpreadConstraints:
+        # Never two pods on one node: a spot interruption takes one node, so at most one pod (the helpdesk
+        # project's live test lost the backend for seconds with both pods on one spot node).
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+          matchLabelKeys:
+            - pod-template-hash # during a rollout, only the pods of the same version count
+        # Over the zones when possible: a preference, not a rule.
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+          matchLabelKeys:
+            - pod-template-hash
+      # The app finishes a request in flight and exits within 25 s of SIGTERM (its smoke test): before the SIGKILL at 30 s.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true # (restricted) the image's user is 10001
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted) the container runtime's default system call filter
+      containers:
+        - name: api
+          image: api # a name only: kustomization.yaml (images) puts the GHCR address and the tag here
+          args: ["api"] # the image's entrypoint is feedback-insights; the command picks the part
+          ports:
+            - name: http
+              containerPort: 8080
+          # Every key of the two Secrets becomes an environment variable (ExternalSecrets, externalsecrets.yaml).
+          # config: the api needs only AWS_REGION and BEDROCK_MODEL_ID of it (the reprocessing estimate is for the
+          # worker's model); it ignores the SQS_* keys.
+          envFrom:
+            - secretRef:
+                name: db
+            - secretRef:
+                name: config
+          env:
+            - name: DB_TLS # RDS requires TLS (require_secure_transport); the app verifies the certificate and the host
+              value: "true"
+            - name: DB_TLS_CA_PATH # the RDS CA bundle, mounted below
+              value: /etc/rds-ca/eu-west-1-bundle.pem
+            - name: AI_PROVIDER # for the reprocessing estimate only: the api never calls the model
+              value: bedrock
+            - name: COOKIE_SECURE # the session cookie only over HTTPS (the default, written out)
+              value: "true"
+            - name: LOG_LEVEL
+              value: INFO
+            # TRUSTED_PROXY_CIDRS: the default (private and loopback ranges) covers the hops in the VPC: CloudFront's
+            # VPC origin, the NLB, Envoy. Checked live in phase H: two clients must show two different IPs.
+          resources:
+            requests: # what the scheduler reserves on a node, and the base of the HPA's percentage
+              cpu: 200m
+              memory: 256Mi
+            limits: # a memory limit (a leak ends in a restart), no CPU limit (it would only throttle)
+              memory: 512Mi
+          # Ready = can serve: /readyz checks the database. Not ready -> no traffic from Envoy, no restart.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Alive = the process answers: /healthz does not touch the database, so a database outage does not
+          # restart every pod at once.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          lifecycle:
+            # A few seconds for Envoy to remove the pod from its endpoints before the app stops accepting.
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted) no Linux capabilities at all
+            readOnlyRootFilesystem: true # the image is built for it (its smoke test): writable /tmp only
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca
+```
+
+`k8s/apps/feedback-insights/api-service.yaml`
+
+```yaml
+# The api inside the cluster: Envoy (the Gateway) sends /api here (api-httproute.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector:
+    app.kubernetes.io/name: api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http # the container's port 8080, by name
+```
+
+`k8s/apps/feedback-insights/api-httproute.yaml`
+
+```yaml
+# /api on the platform's Gateway -> the api. CloudFront sends /api/* here through its VPC origin (terraform/app/api.tf);
+# everything else is the frontend from S3. The Gateway accepts the route because Argo CD labels the namespace
+# gateway-access=true (the platform's ApplicationSet).
+# /healthz, /readyz and /metrics are not under /api: they stay inside the cluster.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api
+spec:
+  parentRefs:
+    - name: public # the Gateway (platform tfvars: gateway.name)
+      namespace: gateway
+      sectionName: http # its listener (port 80)
+  # No hostnames: the Host is CloudFront's domain, which changes with every build. The Gateway is internal: only
+  # CloudFront's VPC origin reaches it.
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api # /api, /api/...; not /apifoo
+      backendRefs:
+        - name: api
+          port: 80
+```
+
+`k8s/apps/feedback-insights/api-hpa.yaml`
+
+```yaml
+# The api's number of pods: from 2 (one may go away while the other answers) to 6, on CPU.
+# More pods than the nodes hold -> pending pods -> Karpenter starts a node (the load test of phase H).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 2
+  maxReplicas: 6 # a ceiling for a lab: 6 x 200m CPU fits in two medium nodes
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70 # of the request (200m): above 140m on average, one more pod
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300 # 5 minutes of low load before a pod goes: no flapping after a burst
+```
+
+`k8s/apps/feedback-insights/api-pdb.yaml`
+
+```yaml
+# A voluntary eviction (a Karpenter consolidation, a node drain) may take only one api pod at a time.
+# Not a forced one: a spot interruption with its 2-minute warning ends with a forced termination (the spread rule in
+# api-deployment.yaml keeps the pods on different nodes for that).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+```
+
+`k8s/apps/feedback-insights/worker-deployment.yaml`
+
+```yaml
+# The worker: the outbox dispatcher (new items -> SQS), the tagging loop (SQS -> Bedrock -> the database) and the
+# dead-letter drain. Its health server listens on :8080 (/healthz, /readyz, /metrics), not reachable from outside.
+# Its AWS rights come from its ServiceAccount through Pod Identity (terraform/app/worker-iam.tf): no access key.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  labels:
+    app.kubernetes.io/name: worker
+spec:
+  # One worker: enough for the sample (4000 items), and every Bedrock call costs money. More workers are safe (the
+  # app fences a message by its attempt count), so this could become an HPA on the queue's length later.
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: worker
+  # No PodDisruptionBudget: with one replica, minAvailable 1 would block every node drain and consolidation.
+  # A worker that goes away loses nothing: its messages come back after the visibility timeout.
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: worker
+    spec:
+      serviceAccountName: worker # Pod Identity: SQS + bedrock:InvokeModel
+      automountServiceAccountToken: false # the Pod Identity agent mounts its own token; the Kubernetes API is not needed
+      nodeSelector:
+        node-role: apps
+      # The worker stops within 25 s of SIGTERM (its smoke test): it finishes the batch in hand.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: worker
+          image: api # the same image as the api (kustomization.yaml)
+          args: ["worker"]
+          ports:
+            - name: health
+              containerPort: 8080
+          # config: AWS_REGION, the queues' URLs, SQS_VISIBILITY_SECONDS, SQS_MAX_RECEIVES, BEDROCK_MODEL_ID. All from
+          # terraform/app (secrets.tf), the same values the queue and the role were made with: the worker checks
+          # SQS_MAX_RECEIVES against the queue's redrive policy at start and refuses to run if they differ.
+          envFrom:
+            - secretRef:
+                name: db
+            - secretRef:
+                name: config
+          env:
+            - name: DB_TLS
+              value: "true"
+            - name: DB_TLS_CA_PATH
+              value: /etc/rds-ca/eu-west-1-bundle.pem
+            - name: AI_PROVIDER # the real model (paid): the fake provider is for local runs only
+              value: bedrock
+            - name: LOG_LEVEL
+              value: INFO
+            # MASK_PII: the default (true) masks e-mails and phone numbers before a text goes to Bedrock.
+          resources:
+            requests:
+              cpu: 100m # mostly waiting for SQS and Bedrock
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          # Ready: the database answers and the provider has not failed 3 times in a row without a retry (the
+          # worker's /readyz turns 503 then). No Service: readiness only shows the state (kubectl get pods).
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 15
+            failureThreshold: 3
+          # Alive: the process and its loop answer; /healthz keeps answering while the database hangs.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 30
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca
+```
+
+`k8s/apps/feedback-insights/cronjob-digest.yaml`
+
+```yaml
+# The weekly digest: every Monday at 06:00 UTC, for the last full week (the app's digest command).
+# The digests page shows it; nothing is sent anywhere. The AI is not called: the digest counts the stored tags.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: digest
+spec:
+  schedule: "0 6 * * 1"
+  timeZone: Etc/UTC # written out: the schedule does not depend on the cluster's time zone
+  concurrencyPolicy: Forbid # a run that is still going blocks the next one, they never overlap
+  startingDeadlineSeconds: 3600 # a run missed by up to an hour (e.g. no node) still starts; older ones are skipped
+  successfulJobsHistoryLimit: 1 # the last good run stays for its logs
+  failedJobsHistoryLimit: 3 # and the last three bad ones
+  jobTemplate:
+    spec:
+      backoffLimit: 1 # one retry, then the run counts as failed
+      activeDeadlineSeconds: 900 # 15 minutes at most
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: digest
+        spec:
+          serviceAccountName: jobs
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          nodeSelector:
+            node-role: apps
+          securityContext:
+            runAsNonRoot: true # (restricted)
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault # (restricted)
+          containers:
+            - name: digest
+              image: api
+              args: ["digest"]
+              envFrom:
+                - secretRef:
+                    name: db
+              env:
+                - name: DB_TLS
+                  value: "true"
+                - name: DB_TLS_CA_PATH
+                  value: /etc/rds-ca/eu-west-1-bundle.pem
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false # (restricted)
+                capabilities:
+                  drop: ["ALL"] # (restricted)
+                readOnlyRootFilesystem: true
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+                - name: rds-ca
+                  mountPath: /etc/rds-ca
+                  readOnly: true
+          volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi
+            - name: rds-ca
+              configMap:
+                name: rds-ca
+```
+
+`k8s/apps/feedback-insights/cronjob-cleanup.yaml`
+
+```yaml
+# Every night at 03:30 UTC: expired sessions and old login failures are deleted (the app's cleanup command).
+# Logins remove a user's own expired sessions; this removes the rest (users who never come back).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cleanup
+spec:
+  schedule: "30 3 * * *"
+  timeZone: Etc/UTC # written out: the schedule does not depend on the cluster's time zone
+  concurrencyPolicy: Forbid # a run that is still going blocks the next one, they never overlap
+  startingDeadlineSeconds: 3600 # a run missed by up to an hour (e.g. no node) still starts; older ones are skipped
+  successfulJobsHistoryLimit: 1 # the last good run stays for its logs
+  failedJobsHistoryLimit: 3 # and the last three bad ones
+  jobTemplate:
+    spec:
+      backoffLimit: 1 # one retry, then the run counts as failed
+      activeDeadlineSeconds: 900 # 15 minutes at most
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: cleanup
+        spec:
+          serviceAccountName: jobs
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          nodeSelector:
+            node-role: apps
+          securityContext:
+            runAsNonRoot: true # (restricted)
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault # (restricted)
+          containers:
+            - name: cleanup
+              image: api
+              args: ["cleanup"]
+              envFrom:
+                - secretRef:
+                    name: db
+              env:
+                - name: DB_TLS
+                  value: "true"
+                - name: DB_TLS_CA_PATH
+                  value: /etc/rds-ca/eu-west-1-bundle.pem
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false # (restricted)
+                capabilities:
+                  drop: ["ALL"] # (restricted)
+                readOnlyRootFilesystem: true
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+                - name: rds-ca
+                  mountPath: /etc/rds-ca
+                  readOnly: true
+          volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi
+            - name: rds-ca
+              configMap:
+                name: rds-ca
+```
+
+`k8s/jobs/create-admin/kustomization.yaml`
+
+```yaml
+# The first admin: a one-off Job, applied by hand once the app runs (phase H), NOT by Argo CD.
+#   kubectl apply -k k8s/jobs/create-admin
+#   kubectl -n feedback-insights wait --for=condition=complete job/create-admin --timeout=5m
+# Not in k8s/apps on purpose: it is an operator's action, not a desired state. The app refuses to create a user that
+# exists (it never resets a working admin's password), so a Job that Argo CD re-ran would fail on every sync.
+# The password: the Secret admin (k8s/apps/feedback-insights/externalsecrets.yaml, from feedback-insights/app):
+#   aws secretsmanager get-secret-value --secret-id feedback-insights/app --query SecretString --output text | jq -r .ADMIN_PASSWORD
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: feedback-insights # the app's namespace (Argo CD made it)
+
+resources:
+  - job.yaml
+
+# The same image and tag as the app (k8s/apps/feedback-insights/kustomization.yaml): the CI updates both (phase F).
+images:
+  - name: api
+    newName: ghcr.io/szino/feedback-insights-cloud-native/api
+    newTag: not-built-yet
+```
+
+`k8s/jobs/create-admin/job.yaml`
+
+```yaml
+# Creates the user "admin" with the password from Secrets Manager. Deletes itself 10 minutes after it finished.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-admin
+  labels:
+    app.kubernetes.io/part-of: feedback-insights
+spec:
+  backoffLimit: 0 # no retry: "exists already" or a bad password would only fail again
+  ttlSecondsAfterFinished: 600 # gone after 10 minutes: its logs can be read until then
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: create-admin
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: create-admin
+          image: api
+          # The app reads the password from stdin (--password-stdin), never from an argument: an argument would be
+          # visible to anyone who can list the processes. The shell only pipes the variable into it.
+          command: ["/bin/sh", "-c"]
+          args:
+            - printf '%s\n' "$ADMIN_PASSWORD" | exec feedback-insights create-admin --username admin --password-stdin
+          envFrom:
+            - secretRef:
+                name: db
+          env:
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: admin
+                  key: ADMIN_PASSWORD
+            - name: DB_TLS
+              value: "true"
+            - name: DB_TLS_CA_PATH
+              value: /etc/rds-ca/eu-west-1-bundle.pem
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 256Mi # argon2id hashing needs a little memory
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca # made by Argo CD with the app (k8s/apps/feedback-insights/kustomization.yaml)
+```
+
+`terraform/platform/modules/gitops/charts/gitops-apps/templates/applicationset.yaml`
+
+````yaml
+# One Argo CD Application per folder of <path> (e.g. k8s/apps/backend -> Application "backend" in namespace backend).
+# The {{` ... `}} parts are NOT Helm: Helm prints them as they are, the ApplicationSet controller fills them in.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: project-apps
+  namespace: {{ .Release.Namespace }}
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+
+  generators:
+    - git:
+        repoURL: {{ required "repoURL is required" .Values.repoURL | quote }}
+        revision: {{ required "revision is required" .Values.revision | quote }}
+        directories:
+          - path: {{ printf "%s/*" (required "path is required" .Values.path) | quote }}
+
+  template:
+    metadata:
+      name: '{{`{{ .path.basename }}`}}'
+      # Deleting the Application deletes what it deployed (teardown, or a folder removed from git).
+      # The name changed in Argo CD 3: the old resources-finalizer.argoproj.io is now IGNORED (no error, no
+      # cleanup: the Application stays "Deleting" forever, live test 2). Check after an upgrade:
+      #   kubectl -n argocd exec argo-cd-argocd-application-controller-0 -- sh -c \
+      #     "grep -aoE 'resources-finalizer[a-z0-9./-]*' \$(command -v argocd-application-controller) | sort -u"
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: project # fixed here, not in git
+      source:
+        repoURL: {{ .Values.repoURL | quote }}
+        targetRevision: {{ .Values.revision | quote }}
+        path: '{{`{{ .path.path }}`}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: '{{`{{ .path.basename }}`}}'
+      syncPolicy:
+        automated:
+          prune: true    # removed from git -> removed from the cluster
+          selfHeal: true # changed by hand -> changed back
+        syncOptions:
+          - CreateNamespace=true
+        # The namespace Argo CD creates may attach routes to the public Gateway: the permission only;
+        # the app is public only if its folder has an HTTPRoute
+        managedNamespaceMetadata:
+          labels:
+            gateway-access: "true"
+            # Every project namespace enforces the "restricted" pod security standard: no root, no privilege
+            # escalation, no capabilities, a seccomp profile. A pod that asks for more is refused at creation
+            # (the platform's own namespaces are Terraform's, with their own levels).
+            pod-security.kubernetes.io/enforce: restricted
+            pod-security.kubernetes.io/warn: restricted```
+
+`.github/workflows/terraform-pr.yml` (the new step and its pinned catalog)
+
+```yaml
+      # The JSON schemas of CRDs (ExternalSecret, HTTPRoute) for kubeconform: the datreeio/CRDs-catalog, pinned to a
+      # commit (a moving branch could change what the check accepts). Update: gh api repos/datreeio/CRDs-catalog/commits/main --jq .sha
+      CRDS_CATALOG_REF: CRDS_CATALOG_SHA_HERE
+
+      # The project's own manifests: what Argo CD deploys (k8s/apps) and the one-off Jobs (k8s/jobs). Their CRDs
+      # (ExternalSecret, HTTPRoute) are checked against the pinned catalog; a kind with no schema anywhere fails.
+      - name: k8s apps and jobs (kustomize + kubeconform)
+        run: |
+          shopt -s nullglob
+          for dir in k8s/apps/*/ k8s/jobs/*/; do
+            echo "::group::$dir"
+            kubectl kustomize "$dir" | "$RUNNER_TEMP/kubeconform" -strict -summary -output pretty \
+              -kubernetes-version "$KUBERNETES_VERSION" -schema-location default \
+              -schema-location "https://raw.githubusercontent.com/datreeio/CRDs-catalog/${CRDS_CATALOG_REF}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+            echo "::endgroup::"
+          done
+````
+
+`k8s/apps/README.md`: the image rule now says GHCR for this project.

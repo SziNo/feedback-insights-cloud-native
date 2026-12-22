@@ -1,0 +1,12 @@
+# A voluntary eviction (a Karpenter consolidation, a node drain) may take only one api pod at a time.
+# Not a forced one: a spot interruption with its 2-minute warning ends with a forced termination (the spread rule in
+# api-deployment.yaml keeps the pods on different nodes for that).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api

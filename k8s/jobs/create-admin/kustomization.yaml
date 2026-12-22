@@ -1,0 +1,20 @@
+# The first admin: a one-off Job, applied by hand once the app runs (phase H), NOT by Argo CD.
+#   kubectl apply -k k8s/jobs/create-admin
+#   kubectl -n feedback-insights wait --for=condition=complete job/create-admin --timeout=5m
+# Not in k8s/apps on purpose: it is an operator's action, not a desired state. The app refuses to create a user that
+# exists (it never resets a working admin's password), so a Job that Argo CD re-ran would fail on every sync.
+# The password: the Secret admin (k8s/apps/feedback-insights/externalsecrets.yaml, from feedback-insights/app):
+#   aws secretsmanager get-secret-value --secret-id feedback-insights/app --query SecretString --output text | jq -r .ADMIN_PASSWORD
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: feedback-insights # the app's namespace (Argo CD made it)
+
+resources:
+  - job.yaml
+
+# The same image and tag as the app (k8s/apps/feedback-insights/kustomization.yaml): the CI updates both (phase F).
+images:
+  - name: api
+    newName: ghcr.io/szino/feedback-insights-cloud-native/api
+    newTag: not-built-yet

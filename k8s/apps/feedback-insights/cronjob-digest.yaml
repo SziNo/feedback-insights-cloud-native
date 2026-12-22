@@ -1,0 +1,69 @@
+# The weekly digest: every Monday at 06:00 UTC, for the last full week (the app's digest command).
+# The digests page shows it; nothing is sent anywhere. The AI is not called: the digest counts the stored tags.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: digest
+spec:
+  schedule: "0 6 * * 1"
+  timeZone: Etc/UTC # written out: the schedule does not depend on the cluster's time zone
+  concurrencyPolicy: Forbid # a run that is still going blocks the next one, they never overlap
+  startingDeadlineSeconds: 3600 # a run missed by up to an hour (e.g. no node) still starts; older ones are skipped
+  successfulJobsHistoryLimit: 1 # the last good run stays for its logs
+  failedJobsHistoryLimit: 3 # and the last three bad ones
+  jobTemplate:
+    spec:
+      backoffLimit: 1 # one retry, then the run counts as failed
+      activeDeadlineSeconds: 900 # 15 minutes at most
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: digest
+        spec:
+          serviceAccountName: jobs
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          nodeSelector:
+            node-role: apps
+          securityContext:
+            runAsNonRoot: true # (restricted)
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault # (restricted)
+          containers:
+            - name: digest
+              image: api
+              args: ["digest"]
+              envFrom:
+                - secretRef:
+                    name: db
+              env:
+                - name: DB_TLS
+                  value: "true"
+                - name: DB_TLS_CA_PATH
+                  value: /etc/rds-ca/eu-west-1-bundle.pem
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false # (restricted)
+                capabilities:
+                  drop: ["ALL"] # (restricted)
+                readOnlyRootFilesystem: true
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+                - name: rds-ca
+                  mountPath: /etc/rds-ca
+                  readOnly: true
+          volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi
+            - name: rds-ca
+              configMap:
+                name: rds-ca

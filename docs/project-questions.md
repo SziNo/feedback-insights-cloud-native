@@ -18,6 +18,7 @@ through the internal Gateway). Phase I ends with a "helpdesk vs Feedback Insight
 3. [Phase B: GitHub settings, the tfvars, the cost](#3-phase-b-github-settings-the-tfvars-the-cost)
 4. [Phase C: the app's AWS parts](#4-phase-c-the-apps-aws-parts)
 5. [Phase D: the account id, the scripts](#5-phase-d-the-account-id-the-scripts)
+6. [Phase E: the app's manifests](#6-phase-e-the-apps-manifests)
 
 ## 1. Phase 0: the repository
 
@@ -332,5 +333,116 @@ the AWS side would be built and nothing would ever run on it.
 GitHub Actions deploys only the frontend (the build to S3, then a CloudFront invalidation). The backend is deployed by
 Argo CD from inside the cluster; the CI's part there is to build the image and change git. There is no backend deploy
 role to copy, and none to leak.
+
+</details>
+
+## 6. Phase E: the app's manifests
+
+Notes: "Phase E: the app's manifests (what Argo CD deploys)"
+
+**6.1** The migration is an Argo CD **Sync** hook in wave -1. Why not a **PreSync** hook, the usual choice for a
+migration?
+
+<details><summary>Answer</summary>
+
+A PreSync hook runs before every resource of the sync. On the first sync the ExternalSecrets (wave -2) do not exist
+yet, so the Secret `db` would not exist, and the migration pod would wait for it for ever. In the Sync phase the waves
+are kept: the secrets first, then the migration, then the code that needs the new schema.
+
+</details>
+
+**6.2** In the helpdesk project the deploy build ran the migration, then `kubectl apply`. Who decides the order here,
+and when does it run?
+
+<details><summary>Answer</summary>
+
+The manifests themselves (the sync-wave annotations), and Argo CD keeps that order on every sync: after every new image
+tag in git, after a sync by hand, after a rebuilt cluster. No pipeline runs commands against the cluster. If the
+migration fails, the sync stops before wave 0, so the new code never starts on an old schema.
+
+</details>
+
+**6.3** The api's Deployment has no `replicas` field. What would happen with `replicas: 2` in git?
+
+<details><summary>Answer</summary>
+
+The HPA sets the Deployment's replicas (2-6). Argo CD compares the live object with git: with `replicas: 2` in git, every
+sync (and `selfHeal`) would set it back to 2, and the HPA would raise it again. The two would fight; under load the api
+would keep losing pods. Without the field in git, Argo CD has nothing to compare, and the HPA owns the number.
+
+</details>
+
+**6.4** Why is `create-admin` a Job in `k8s/jobs/`, applied by hand, and not in `k8s/apps/` with the rest?
+
+<details><summary>Answer</summary>
+
+Everything in `k8s/apps/` is desired state that Argo CD applies again and again. The app refuses to create a user that
+exists (it never resets a working admin's password), so a Job that Argo CD re-ran would fail on every sync after the
+first, and the Application would show an error for ever. Creating the first admin is an operator's action, done once.
+
+</details>
+
+**6.5** Someone runs `kubectl -n feedback-insights scale deployment worker --replicas=3` to tag faster. What happens,
+and what is the right way?
+
+<details><summary>Answer</summary>
+
+Argo CD sees the live object differ from git (`replicas: 1`) and, with `selfHeal`, sets it back to 1 within minutes.
+In GitOps the change is a commit: `replicas: 3` in `worker-deployment.yaml`, a pull request, a merge. It costs more
+Bedrock calls at once, not more in total: the same items get tagged, only faster.
+
+</details>
+
+**6.6** The api runs with `AI_PROVIDER=bedrock`, but it has no AWS role. Why both?
+
+<details><summary>Answer</summary>
+
+The api never calls the model; it only estimates what a reprocessing would cost, with the model's prices, so it must
+know which model the worker uses (`BEDROCK_MODEL_ID` from the Secret `config`). Its ServiceAccount `api` has no Pod
+Identity association: if the api ever tried to call Bedrock or SQS, AWS would refuse it. Only `worker` has the role.
+
+</details>
+
+**6.7** The worker has one replica and no PodDisruptionBudget. Why no PDB, when the api has one?
+
+<details><summary>Answer</summary>
+
+A PDB with `minAvailable: 1` on a single replica forbids every voluntary eviction: a node drain or a Karpenter
+consolidation would wait for ever. The worker can go away safely: a message it had in hand comes back after the
+visibility timeout, and the new worker tags it. The api has two or more pods, so its PDB lets one go at a time.
+
+</details>
+
+**6.8** The ExternalSecrets name `feedback-insights/db`, not an ARN, and refer to a `ClusterSecretStore`. What would
+break if they used a namespaced `SecretStore` defined in this folder instead?
+
+<details><summary>Answer</summary>
+
+Nothing would break at once, but the store would need the AWS side in git: its region, and (without the controller's
+own role) an auth block naming a ServiceAccount with a role. The `ClusterSecretStore` is Terraform's: it knows the
+region and uses External Secrets' Pod Identity role, and only this namespace may use it. Git keeps only "which secret".
+
+</details>
+
+**6.9** How does the namespace get the `restricted` pod security level, when the folder may contain no `Namespace`
+manifest?
+
+<details><summary>Answer</summary>
+
+The platform's ApplicationSet creates the namespace (`CreateNamespace=true`) with `managedNamespaceMetadata` labels:
+`gateway-access: "true"` and now `pod-security.kubernetes.io/enforce: restricted`. So every project namespace gets it,
+from the platform, and a project cannot lower it from git. A pod without `runAsNonRoot`, `seccompProfile`,
+`allowPrivilegeEscalation: false` and dropped capabilities is refused at creation.
+
+</details>
+
+**6.10** Until phase F, both kustomizations say `newTag: not-built-yet`. What does the cluster show, and why is that
+not a reason to put `latest` there?
+
+<details><summary>Answer</summary>
+
+The pods wait in `ImagePullBackOff` (and the migration Job with them): there is no image with that tag. `latest` would
+pull something, but git would no longer say WHICH image runs: a new push would change the cluster without a commit, and
+Argo CD could not tell the difference. A fixed tag (the commit SHA) makes every new image a commit Argo CD sees.
 
 </details>

@@ -29,7 +29,7 @@ k8s/apps/
 | No cluster-wide objects (`ClusterRole`, CRDs, ...) and no `Namespace` manifests                | they belong to the platform; Argo CD creates the namespace |
 | Folder names: not a platform namespace (`kube-system`, `gateway`, `monitoring`, `argocd`, ...) | the AppProject denies them                                 |
 | A Deployment scaled by an HPA: leave `replicas` out                                            | otherwise Argo CD and the HPA overwrite each other         |
-| Images from ECR with a fixed tag (the commit SHA), not `latest`                                | a new image = a new tag in git = a new commit Argo CD sees |
+| Images with a fixed tag (the commit SHA), not `latest`; this project: GHCR, not ECR            | a new image = a new tag in git = a new commit Argo CD sees |
 
 ## Public traffic
 

@@ -1,0 +1,131 @@
+# The API (FastAPI on :8080). The namespace enforces the "restricted" pod security standard (the platform's
+# ApplicationSet labels it): every field it asks for is marked (restricted), without them the pod is refused.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    app.kubernetes.io/name: api
+spec:
+  # No replicas: the HPA (api-hpa.yaml) owns the number. With a value here, Argo CD and the HPA would overwrite
+  # each other on every sync (the template's rule, k8s/apps/README.md).
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod first, then an old one goes: never fewer ready pods than the HPA asked for.
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+    spec:
+      serviceAccountName: api # no AWS role
+      automountServiceAccountToken: false # the app never talks to the Kubernetes API
+      # The Karpenter nodes: the two system nodes are full (the platform's rule).
+      nodeSelector:
+        node-role: apps
+      topologySpreadConstraints:
+        # Never two pods on one node: a spot interruption takes one node, so at most one pod (the helpdesk
+        # project's live test lost the backend for seconds with both pods on one spot node).
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+          matchLabelKeys:
+            - pod-template-hash # during a rollout, only the pods of the same version count
+        # Over the zones when possible: a preference, not a rule.
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+          matchLabelKeys:
+            - pod-template-hash
+      # The app finishes a request in flight and exits within 25 s of SIGTERM (its smoke test): before the SIGKILL at 30 s.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true # (restricted) the image's user is 10001
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted) the container runtime's default system call filter
+      containers:
+        - name: api
+          image: api # a name only: kustomization.yaml (images) puts the GHCR address and the tag here
+          args: ["api"] # the image's entrypoint is feedback-insights; the command picks the part
+          ports:
+            - name: http
+              containerPort: 8080
+          # Every key of the two Secrets becomes an environment variable (ExternalSecrets, externalsecrets.yaml).
+          # config: the api needs only AWS_REGION and BEDROCK_MODEL_ID of it (the reprocessing estimate is for the
+          # worker's model); it ignores the SQS_* keys.
+          envFrom:
+            - secretRef:
+                name: db
+            - secretRef:
+                name: config
+          env:
+            - name: DB_TLS # RDS requires TLS (require_secure_transport); the app verifies the certificate and the host
+              value: "true"
+            - name: DB_TLS_CA_PATH # the RDS CA bundle, mounted below
+              value: /etc/rds-ca/eu-west-1-bundle.pem
+            - name: AI_PROVIDER # for the reprocessing estimate only: the api never calls the model
+              value: bedrock
+            - name: COOKIE_SECURE # the session cookie only over HTTPS (the default, written out)
+              value: "true"
+            - name: LOG_LEVEL
+              value: INFO
+            # TRUSTED_PROXY_CIDRS: the default (private and loopback ranges) covers the hops in the VPC: CloudFront's
+            # VPC origin, the NLB, Envoy. Checked live in phase H: two clients must show two different IPs.
+          resources:
+            requests: # what the scheduler reserves on a node, and the base of the HPA's percentage
+              cpu: 200m
+              memory: 256Mi
+            limits: # a memory limit (a leak ends in a restart), no CPU limit (it would only throttle)
+              memory: 512Mi
+          # Ready = can serve: /readyz checks the database. Not ready -> no traffic from Envoy, no restart.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Alive = the process answers: /healthz does not touch the database, so a database outage does not
+          # restart every pod at once.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          lifecycle:
+            # A few seconds for Envoy to remove the pod from its endpoints before the app stops accepting.
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted) no Linux capabilities at all
+            readOnlyRootFilesystem: true # the image is built for it (its smoke test): writable /tmp only
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca
