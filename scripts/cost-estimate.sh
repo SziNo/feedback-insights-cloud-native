@@ -5,6 +5,7 @@
 #
 # Prices: eu-west-1, measured from the bill of live test 2 (Cost Explorer by usage type, 2026-12-17):
 # cost / quantity for each usage type. Spot: what was paid that day (it moves a little every hour).
+# The database (terraform/app/, if its tfvars exist): AWS list prices, not yet measured on a bill.
 # Not counted: your apps' traffic, data to the internet, CloudWatch logs (the control plane logs fit in the free tier).
 #
 # Usage:  ./scripts/cost-estimate.sh                  the platform as the tfvars describe it
@@ -33,10 +34,14 @@ PRICE_GP3_GB_MONTH=0.088    # EBS:VolumeUsage.gp3
 PRICE_SPOT_NODE_HOUR=0.034  # SpotUsage: c5.large 0.040, t8i.medium 0.028 (what Karpenter picked)
 NODE_DISK_GB=24             # Bottlerocket: ~4 GB OS + 20 GB data volume per node
 HOURS_PER_MONTH=730
+PRICE_DB_MICRO_HOUR=0.018   # list price: RDS MySQL db.t4g.micro, Single-AZ
+PRICE_DB_GP3_GB_MONTH=0.127 # list price: RDS gp3 storage (backups up to the database's size are free)
+PRICE_SECRET_MONTH=0.40     # list price: one Secrets Manager secret (3: the database, the app's, the worker's)
 BUILD_NAT_GB="4-9"          # images pulled through the NAT per build (live test 2: 9.1 GB, with node replacements)
 
 INFRA_VARS="$TF_DIR/infra/terraform.tfvars"
 PLATFORM_VARS="$TF_DIR/platform/terraform.tfvars"
+APP_VARS="$TF_DIR/app/terraform.tfvars" # optional: a project's own root (the database)
 for file in "$INFRA_VARS" "$PLATFORM_VARS"; do
   [ -f "$file" ] || fail "$file not found: copy terraform.tfvars.example and fill it in"
 done
@@ -55,10 +60,16 @@ prometheus_gi=$(tfvar_raw "$PLATFORM_VARS" prometheus_volume_gi)
 gateway_internal=false
 grep -Eq '^[[:space:]]*scheme[[:space:]]*=[[:space:]]*"internal"' "$PLATFORM_VARS" && gateway_internal=true
 loki_gi=$(tfvar_raw "$PLATFORM_VARS" loki_volume_gi)
+db_class="" db_gb=0
+if [ -f "$APP_VARS" ]; then
+  db_class=$(tfvar "$APP_VARS" db_instance_class)
+  db_gb=$(tfvar_raw "$APP_VARS" db_allocated_storage_gb)
+fi
 
 [ "$single_nat" = "true" ] && nat_count=1 || nat_count=${az_count:-3}
 [ "$karpenter" = "true" ] || app_nodes=0 # without Karpenter the apps run on the system nodes
 [ "$region" = "eu-west-1" ] || warn "the prices are from eu-west-1; $region differs a little (usually by a few percent)"
+[ -z "$db_class" ] || [ "$db_class" = "db.t4g.micro" ] || warn "the database price is for db.t4g.micro, the tfvars ask for $db_class"
 [ "${system_type:-t3.medium}" = "t3.medium" ] || warn "the price is for t3.medium system nodes, the tfvars ask for $system_type"
 
 # The optional stacks run on Karpenter nodes (spot). By their requests (CPU, memory, max 17 pods per medium node):
@@ -75,7 +86,9 @@ awk -v nodes="${system_nodes:-2}" -v zones="${az_count:-3}" -v nat="$nat_count" 
   -v vol="$volumes_gi" -v internal="$gateway_internal" -v obs="$observability" -v gitops="$gitops" -v karpenter="$karpenter" \
   -v eks="$PRICE_EKS_HOUR" -v sys="$PRICE_SYSTEM_NODE_HOUR" -v nath="$PRICE_NAT_HOUR" -v natgb="$PRICE_NAT_GB" \
   -v ip="$PRICE_IPV4_HOUR" -v nlb="$PRICE_NLB_HOUR" -v gp3="$PRICE_GP3_GB_MONTH" -v spot="$PRICE_SPOT_NODE_HOUR" \
-  -v disk="$NODE_DISK_GB" -v month="$HOURS_PER_MONTH" -v build="$BUILD_NAT_GB" '
+  -v disk="$NODE_DISK_GB" -v month="$HOURS_PER_MONTH" -v build="$BUILD_NAT_GB" \
+  -v db_class="$db_class" -v db_gb="${db_gb:-20}" -v dbh="$PRICE_DB_MICRO_HOUR" -v dbgp3="$PRICE_DB_GP3_GB_MONTH" \
+  -v secret="$PRICE_SECRET_MONTH" '
 function line(label, usd) { printf "    %-52s %6.3f USD/h\n", label, usd; total += usd }
 BEGIN {
   gb_hour = gp3 / month                     # one GB of gp3 for one hour
@@ -91,6 +104,8 @@ BEGIN {
     line(label, stack * (spot + disk * gb_hour))
   }
   if (vol > 0) line(sprintf("observability volumes: %d GB gp3", vol), vol * gb_hour)
+  if (db_class != "") line(sprintf("database: RDS %s, %d GB gp3, 3 secrets", db_class, db_gb), \
+    dbh + db_gb * dbgp3 / month + 3 * secret / month)
   if (apps > 0) line(sprintf("your apps: %d spot node(s) (--app-nodes)", apps), apps * (spot + disk * gb_hour))
   printf "    %-52s %6.3f USD/h\n", "TOTAL while it runs", total
   printf "    %-52s %6.2f USD\n", "left running for a day", total * 24

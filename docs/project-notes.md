@@ -1678,3 +1678,1331 @@ output "external_secrets_role_arn" {
             echo "::endgroup::"
           done
 ```
+
+---
+
+## Phase D: keeping the account id out of git, the scripts
+
+### What was done
+
+- **Decided: how the two account-specific values stay out of git** (the open point of phase C). Szino accepted both
+  proposals.
+- **A third secret, `feedback-insights/config`** (`secrets.tf`): the queues' URLs, and with them the queue settings and
+  the model, all from the tfvars. External Secrets may read it (`iam.tf`).
+- **The scripts know the app root**, taken over from the helpdesk project and changed where GitOps differs:
+  `apply-all.sh`, `teardown.sh`, `github-ci-secrets.sh`, `cost-estimate.sh`, `lib/common.sh`.
+- **No live try in between** (Szino's decision, as in the helpdesk project): everything is built once, in phase H, and
+  fixed there.
+
+### The two values with the account id
+
+| Value                                             | Chosen                                                                                                                  | Rejected, and why                                                                                                                                                                                                                                                       |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The queues' URLs (`SQS_QUEUE_URL`, `SQS_DLQ_URL`) | **a third fixed-name secret**, `feedback-insights/config`, brought into the pods by External Secrets like the other two | the app looks the URL up by the queue's name with `GetQueueUrl` (a change in the app and one more IAM right); a ConfigMap written by Terraform into the namespace (two owners of one namespace: Terraform and Argo CD)                                                  |
+| The image's address                               | **GHCR** (`ghcr.io/szino/feedback-insights-cloud-native/api`), public; built in phase F                                 | ECR with Terraform overriding the image name in the ApplicationSet (a change in the template's gitops module, and the image's name and tag would come from two places); Argo CD Image Updater with ECR (it writes the full address, account id included, back into git) |
+
+**The config secret holds no secret.** It is a secret because External Secrets is the one way this project brings
+values made by Terraform into the pods without git. It also became the single source of the values that must agree
+with the AWS side: `SQS_MAX_RECEIVES` is the redrive policy's `maxReceiveCount` (the worker refuses to start
+otherwise), `SQS_VISIBILITY_SECONDS` the queue's, `BEDROCK_MODEL_ID` the profile the worker's role allows. They come from
+one tfvars value each, so they cannot drift apart. A normal `secret_string`, not write-only: nothing secret, so it may
+be in the state, and Terraform updates it when a value changes.
+
+**GHCR, so ECR goes unused.** `ecr_repositories = ["api"]` stays in the infra tfvars: an empty list would leave the
+template's `ecr-push` role with a policy statement without resources, which IAM refuses. An empty repository costs
+nothing. To the template's list: allow an empty `ecr_repositories`.
+
+**A trap for phase F, already seen.** The new image's tag must get into git, and `main` takes only pull requests. A
+pull request opened with the workflow's own `GITHUB_TOKEN` starts no workflow, so the required checks would never run
+and the pull request would wait for ever. Phase F needs another way (a GitHub App's token, or something else).
+
+### The scripts: what GitOps changed
+
+| Script                 | From the helpdesk project                                                                                                                                                                         | Different here                                                                                                                                                                                                                                                      |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apply-all.sh`         | the app root after the platform (it reads the cluster and the Gateway's NLB); the same `project_name`, `owner`, `region` and GitHub subject as the other roots; the Gateway internal; the summary | no `kubectl_version` check (no CodeBuild); **a new check: `enable_gitops = true`**, because nothing else would deploy the app; the summary shows the first admin's password (`ADMIN_PASSWORD`)                                                                      |
+| `teardown.sh`          | the app root destroyed while the cluster and the NLB exist; stop if it has a state but the cluster is gone; `backend_override.tf` back; RDS and CloudFront in the report                          | **step 2b, after Argo CD's step 2**, not before it as in the helpdesk project: the app's namespace is Argo CD's, so its Applications go first; `external-secrets` is kept in step 2 (its owner, the app root, deletes it); SQS queues and secrets in the report too |
+| `github-ci-secrets.sh` | the app's values copied into the `production` environment after the app root's apply                                                                                                              | **only the frontend's**: `AWS_ROLE_FRONTEND_ARN`, `FRONTEND_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID`; no backend deploy role and no CodeBuild project                                                                                                                  |
+| `cost-estimate.sh`     | a database line from the app's tfvars                                                                                                                                                             | MySQL's list price, 3 secrets                                                                                                                                                                                                                                       |
+| `lib/common.sh`        | `gateway_scheme` (internal or internet-facing, asked from the cluster)                                                                                                                            | the same                                                                                                                                                                                                                                                            |
+
+**The first sync may fail, and that is fine.** `apply-all.sh` builds the platform (with Argo CD) before the app root.
+When the app's manifests are in git (phase E), Argo CD tries to create the ExternalSecrets before the app root has
+installed the External Secrets CRDs and the `ClusterSecretStore`. That sync fails and a later one succeeds. Phase H
+watches it.
+
+`cost-estimate.sh --app-nodes 1` with the example tfvars now shows a line
+`database: RDS db.t4g.micro, 20 GB gp3, 3 secrets  0.023 USD/h`.
+
+### How to check it
+
+```bash
+cd scripts && shellcheck -x apply-all.sh teardown.sh github-ci-secrets.sh cost-estimate.sh lib/common.sh && cd ..
+./scripts/cost-estimate.sh --app-nodes 1        # a database line
+cd terraform/app && terraform fmt -check && terraform validate && cd ../..
+```
+
+### The code, with its comments
+
+The whole changed files.
+
+`terraform/app/secrets.tf`
+
+```hcl
+# ==========================================================================================
+# The app's secrets in AWS Secrets Manager, under FIXED names: the ExternalSecrets in git (Argo CD)
+# refer to them by name, so git holds no ARN and no account id. Terraform generates the values but
+# NEVER keeps them: an ephemeral value goes through a write-only argument, so it is in no plan and no state.
+#
+#   feedback-insights/db      DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD   the api, the worker, the Jobs
+#   feedback-insights/app     ADMIN_PASSWORD                                    only the create-admin Job
+#   feedback-insights/config  AWS_REGION, SQS_*, BEDROCK_MODEL_ID               the worker (and the api's estimate)
+# ==========================================================================================
+
+# The database password: generated in the apply, forgotten right after it ("ephemeral").
+# Letters and digits only: nothing to escape anywhere (the URL, a shell, the RDS rules on / @ " and spaces).
+ephemeral "random_password" "db" {
+  length  = 40    # about 238 bits: far beyond guessing
+  special = false # letters and digits only
+}
+
+# The first admin's password, for the create-admin Job (phase E). The app's rule: 12-128 characters.
+ephemeral "random_password" "admin" {
+  length  = 32    # well inside the app's 12-128
+  special = false # letters and digits only
+}
+
+# ---------- feedback-insights/db ----------
+resource "aws_secretsmanager_secret" "db" {
+  name        = "${var.project_name}/db"                           # the fixed name the ExternalSecret uses
+  description = "How the app connects to its database (RDS MySQL)" # shown in the console
+
+  # A lab: deleted at once on destroy. The default 30-day recovery window would keep the name taken,
+  # and the next build would fail ("a secret with this name is already scheduled for deletion").
+  recovery_window_in_days = 0
+}
+
+# One JSON: External Secrets maps every key to an environment variable of the same name (phase E).
+resource "aws_secretsmanager_secret_version" "db" {
+  secret_id = aws_secretsmanager_secret.db.id # the secret above
+
+  # Write-only (_wo): sent to AWS, saved nowhere. The non-secret parts come from the database itself.
+  secret_string_wo = jsonencode({
+    DB_HOST     = aws_db_instance.this.address        # the database's private DNS name
+    DB_PORT     = tostring(aws_db_instance.this.port) # 3306, as text: environment variables are text
+    DB_NAME     = aws_db_instance.this.db_name        # feedback
+    DB_USER     = aws_db_instance.this.username       # feedback
+    DB_PASSWORD = ephemeral.random_password.db.result # the SAME value as password_wo in database.tf
+  })
+  secret_string_wo_version = var.db_password_version # written only when this number changes (or on create)
+
+  lifecycle {
+    # Terraform cannot see a write-only value drift. If the database is rebuilt, it gets the password of
+    # THAT apply: this version is rebuilt with it in the same apply, so the two can never differ.
+    replace_triggered_by = [aws_db_instance.this.id]
+  }
+}
+
+# ---------- feedback-insights/app ----------
+resource "aws_secretsmanager_secret" "app" {
+  name                    = "${var.project_name}/app"                           # the fixed name the ExternalSecret uses
+  description             = "The app's own secrets: the first admin's password" # shown in the console
+  recovery_window_in_days = 0                                                   # deleted at once on destroy (as above)
+}
+
+resource "aws_secretsmanager_secret_version" "app" {
+  secret_id = aws_secretsmanager_secret.app.id # the secret above
+
+  secret_string_wo = jsonencode({
+    ADMIN_PASSWORD = ephemeral.random_password.admin.result # read by the create-admin Job only (phase E)
+  })
+  secret_string_wo_version = var.app_secret_version # new values: raise it by one in the tfvars and apply
+}
+
+
+# ---------- feedback-insights/config ----------
+# Not secret, but made here and specific to this account: the queues' URLs hold the account id, and git (a
+# public repository, read by Argo CD) must not. External Secrets brings them into the pods like the secrets.
+# The queue settings and the model are here too, from the same tfvars values the queue and the worker's role
+# were made with: the worker checks SQS_MAX_RECEIVES against the queue at start, so they cannot drift apart.
+resource "aws_secretsmanager_secret" "config" {
+  name                    = "${var.project_name}/config"                           # the fixed name the ExternalSecret uses
+  description             = "The app's settings from Terraform (queue URLs, the model)" # shown in the console
+  recovery_window_in_days = 0                                                        # deleted at once on destroy (as above)
+}
+
+resource "aws_secretsmanager_secret_version" "config" {
+  secret_id = aws_secretsmanager_secret.config.id # the secret above
+
+  # A normal (not write-only) value: nothing secret, so it may be in the state, and Terraform updates it
+  # whenever one of the values changes.
+  secret_string = jsonencode({
+    AWS_REGION             = var.region                             # boto3's region
+    SQS_QUEUE_URL          = aws_sqs_queue.main.url                 # queue.tf
+    SQS_DLQ_URL            = aws_sqs_queue.dlq.url                  # queue.tf
+    SQS_VISIBILITY_SECONDS = tostring(var.queue_visibility_seconds) # the same value as the queue's
+    SQS_MAX_RECEIVES       = tostring(var.queue_max_receives)       # the same value as the redrive policy's
+    BEDROCK_MODEL_ID       = var.bedrock_inference_profile_id       # the same profile the worker's role allows
+  })
+}
+```
+
+`terraform/app/iam.tf`
+
+```hcl
+# ==========================================================================================
+# Who may do what for the app, apart from the worker (worker-iam.tf):
+#   - GitHub Actions, frontend: upload the built files to the bucket and refresh CloudFront's cache.
+#   - External Secrets (Pod Identity): read the app's three secrets, nothing else.
+# No backend deploy role here, unlike the helpdesk project (CodeBuild + kubectl): with GitOps, Argo CD
+# inside the cluster pulls the manifests from git, so nobody outside needs rights on the cluster.
+# ==========================================================================================
+
+# ---------- GitHub Actions: who may assume the deploy roles ----------
+# The GitHub OIDC provider: one per AWS account, created earlier (infra: create_github_oidc_provider). Only looked up.
+data "aws_iam_openid_connect_provider" "github" {
+  url = "https://token.actions.githubusercontent.com"
+}
+
+# The trust policy of the deploy role: a GitHub token, for THIS repository, from a job that runs in the
+# production environment. That environment only allows main and needs my approval (github-setup.sh).
+data "aws_iam_policy_document" "github_deploy_trust" {
+  statement {
+    # An outside identity (GitHub) with a token, not an AWS user or service.
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"                                       # an identity provider, not an AWS account
+      identifiers = [data.aws_iam_openid_connect_provider.github.arn] # GitHub's
+    }
+
+    # The token is meant for AWS STS.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    # Which repository and which situation. With a GitHub environment, `sub` ends in :environment:<name>.
+    # Without this condition, ANY repository on GitHub could assume the role.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["${var.github_oidc_subject_prefix}:environment:${var.github_environment}"]
+    }
+  }
+}
+
+# ---------- GitHub Actions: the frontend upload ----------
+resource "aws_iam_role" "github_frontend" {
+  name               = "${var.project_name}-gha-frontend"                    # the role's name
+  assume_role_policy = data.aws_iam_policy_document.github_deploy_trust.json # only this repo's production jobs
+}
+
+data "aws_iam_policy_document" "github_frontend" {
+  # aws s3 sync lists the bucket to see what is already there (and what to delete with --delete).
+  statement {
+    sid       = "ListTheBucket"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.frontend.arn] # the bucket itself: listing is a bucket action
+  }
+
+  # Upload and delete files: only in this bucket.
+  statement {
+    sid       = "WriteTheFiles"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.frontend.arn}/*"] # the objects in it: /* after the bucket's ARN
+  }
+
+  # After an upload: tell CloudFront to drop its cached index.html (and wait until it did).
+  statement {
+    sid       = "RefreshTheCache"
+    actions   = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"]
+    resources = [aws_cloudfront_distribution.frontend.arn] # this distribution only
+  }
+}
+
+# An inline policy: it belongs to this one role and is deleted with it (like the template's ecr-push).
+resource "aws_iam_role_policy" "github_frontend" {
+  name   = "frontend-deploy"
+  role   = aws_iam_role.github_frontend.id
+  policy = data.aws_iam_policy_document.github_frontend.json
+}
+
+# ---------- External Secrets: read the app's secrets (Pod Identity) ----------
+locals {
+  # Where External Secrets runs: external-secrets.tf installs it with exactly these names.
+  # The association below gives the role to this ServiceAccount in this namespace.
+  external_secrets_namespace       = "external-secrets"
+  external_secrets_service_account = "external-secrets"
+}
+
+data "aws_iam_policy_document" "external_secrets" {
+  # Read the app's three secrets (secrets.tf). Nothing else: not another project's, not the platform's.
+  statement {
+    sid     = "ReadTheAppSecrets"
+    actions = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"] # read only
+    resources = [
+      aws_secretsmanager_secret.db.arn,  # feedback-insights/db
+      aws_secretsmanager_secret.app.arn,    # feedback-insights/app
+      aws_secretsmanager_secret.config.arn, # feedback-insights/config
+    ]
+  }
+}
+
+# The template's shared module: the Pod Identity trust, the role, the policy and the association.
+module "external_secrets_role" {
+  source = "../modules/pod-identity-role"
+
+  name = "${var.project_name}-external-secrets" # the IAM role's name
+
+  permissions = {
+    policies = {
+      read-secrets = data.aws_iam_policy_document.external_secrets.json # the policy above
+    }
+  }
+
+  association = {
+    cluster_name    = var.cluster_name
+    namespace       = local.external_secrets_namespace
+    service_account = local.external_secrets_service_account
+  }
+}
+```
+
+`terraform/app/outputs.tf`
+
+```hcl
+# What the root made: the first check after an apply (terraform -chdir=terraform/app output).
+# No secret here: the secrets' NAMES only, the values stay in Secrets Manager.
+
+# ---------- The database ----------
+output "db_host" {
+  description = "The database's DNS name (it is also in the secret feedback-insights/db). Private: resolves only inside the VPC."
+  value       = aws_db_instance.this.address
+}
+
+# ---------- The queue: the worker's SQS_QUEUE_URL and SQS_DLQ_URL (phase E) ----------
+output "queue_url" {
+  description = "The main queue's URL."
+  value       = aws_sqs_queue.main.url
+}
+
+output "dlq_url" {
+  description = "The dead-letter queue's URL."
+  value       = aws_sqs_queue.dlq.url
+}
+
+# ---------- The secrets: their names (External Secrets and the admin use them) ----------
+output "db_secret_name" {
+  description = "The database secret (DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD)."
+  value       = aws_secretsmanager_secret.db.name
+}
+
+output "config_secret_name" {
+  description = "The app's settings from Terraform (AWS_REGION, SQS_*, BEDROCK_MODEL_ID)."
+  value       = aws_secretsmanager_secret.config.name
+}
+
+output "app_secret_name" {
+  description = "The app's secret: aws secretsmanager get-secret-value --secret-id <this> shows the first admin's password."
+  value       = aws_secretsmanager_secret.app.name
+}
+
+# ---------- The frontend: what the deploy workflow needs (phase F) ----------
+output "frontend_url" {
+  description = "The app's address: CloudFront's own domain."
+  value       = "https://${aws_cloudfront_distribution.frontend.domain_name}"
+}
+
+output "frontend_bucket_name" {
+  description = "The bucket the deploy uploads the built frontend to."
+  value       = aws_s3_bucket.frontend.bucket
+}
+
+output "cloudfront_distribution_id" {
+  description = "The distribution: the deploy invalidates index.html here after an upload."
+  value       = aws_cloudfront_distribution.frontend.id
+}
+
+# ---------- The roles ----------
+output "github_frontend_role_arn" {
+  description = "GitHub Actions assumes this role to upload the frontend (phase F)."
+  value       = aws_iam_role.github_frontend.arn
+}
+
+output "worker_role_arn" {
+  description = "The worker's Pod Identity role (SQS + Bedrock): for checking in the IAM console."
+  value       = module.worker_role.role_arn
+}
+
+output "external_secrets_role_arn" {
+  description = "External Secrets' Pod Identity role (reads the three secrets)."
+  value       = module.external_secrets_role.role_arn
+}
+```
+
+`scripts/apply-all.sh`
+
+```bash
+#!/usr/bin/env bash
+# ==========================================================================================
+# Build the whole environment: bootstrap -> infra -> (GitHub CI) -> platform -> app.
+# app (terraform/app: the project's own AWS parts) only if terraform/app/terraform.tfvars exists: without it the
+# script builds the platform alone, like the template's.
+# Every root: plan to a file, you see it, you approve it, exactly that plan is applied (no auto-approve).
+# Safe to run again: Terraform does not create what already exists, so after a failure just start it again.
+# Needs: terraform, aws (logged in), kubectl, helm, jq, curl, git; gh only for the CI step.
+# Before: terraform.tfvars in the roots (from the *.example files), scripts/github-setup.sh once.
+#
+# Usage:  ./scripts/apply-all.sh
+# Then:   ./scripts/smoke-test.sh     and at the end     ./scripts/teardown.sh
+# ==========================================================================================
+source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
+BOOTSTRAP="$TF_DIR/bootstrap"
+INFRA="$TF_DIR/infra"
+PLATFORM="$TF_DIR/platform"
+APP="$TF_DIR/app"
+# The project's own root takes part only when it is configured. Decided once, here: every later step asks $with_app.
+with_app=false
+[ -f "$APP/terraform.tfvars" ] && with_app=true
+
+# ---------- 0. Preconditions: everything that would otherwise fail in the middle of a 20-minute apply ----------
+log "Checks"
+require_tools terraform aws kubectl helm jq curl git
+require_aws
+info "$(terraform version | head -n 1)"
+
+for dir in "$BOOTSTRAP" "$INFRA" "$PLATFORM"; do
+  [ -f "$dir/terraform.tfvars" ] || fail "$dir/terraform.tfvars not found: copy terraform.tfvars.example and fill it in"
+done
+
+project=$(tfvar "$BOOTSTRAP/terraform.tfvars" project_name)
+owner=$(tfvar "$BOOTSTRAP/terraform.tfvars" owner)
+region=$(tfvar "$BOOTSTRAP/terraform.tfvars" region)
+roots_to_compare=("$INFRA" "$PLATFORM")
+[ "$with_app" = true ] && roots_to_compare+=("$APP")
+for dir in "${roots_to_compare[@]}"; do
+  for name in project_name owner region; do
+    [ "$(tfvar "$dir/terraform.tfvars" "$name")" = "$(tfvar "$BOOTSTRAP/terraform.tfvars" "$name")" ] \
+      || fail "$name differs in $dir/terraform.tfvars and terraform/bootstrap/terraform.tfvars"
+  done
+done
+info "project: $project, owner: $owner, region: $region"
+if [ "$with_app" = true ]; then
+  info "the project's own root (terraform/app) is configured: it is built after the platform"
+else
+  info "no terraform/app/terraform.tfvars: the platform only"
+fi
+
+# Without an access entry for you, kubectl gets 401 after the apply (md 7). SSO session ARNs look
+# different from the role ARN in the tfvars, so only a warning.
+caller=$(aws sts get-caller-identity --query Arn --output text)
+grep -qF "\"$caller\"" "$INFRA/terraform.tfvars" \
+  || warn "you ($caller) are not in cluster_admin_principal_arns: kubectl and the platform root need cluster access"
+
+# The EKS endpoint accepts only public_access_cidrs: with a new IP the platform root cannot reach the cluster
+my_ip=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
+grep -qF "\"$my_ip/32\"" "$INFRA/terraform.tfvars" \
+  || fail "your public IP $my_ip/32 is not in public_access_cidrs (terraform/infra/terraform.tfvars): update it first"
+info "public IP $my_ip/32 is allowed"
+
+# The CI roles trust only tokens whose `sub` starts with github_oidc_subject_prefix. GitHub decides the format
+# (immutable subject: repo:owner@id/repo@id), so compare it with what this repository really sends.
+oidc_prefix=$(tfvar "$INFRA/terraform.tfvars" github_oidc_subject_prefix)
+[ -n "$oidc_prefix" ] || fail "github_oidc_subject_prefix is missing from terraform/infra/terraform.tfvars"
+if command -v gh > /dev/null && gh auth status > /dev/null 2>&1; then
+  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+  oidc_sub=$(gh api "repos/$repo/actions/oidc/customization/sub")
+  if [ "$(jq -r .use_default <<< "$oidc_sub")" != "true" ]; then
+    warn "$repo uses a custom OIDC sub template: check github_oidc_subject_prefix by hand"
+  else
+    expected=$(jq -r --arg r "$repo" '.sub_claim_prefix // ("repo:" + $r)' <<< "$oidc_sub")
+    [ "$oidc_prefix" = "$expected" ] \
+      || fail "github_oidc_subject_prefix is \"$oidc_prefix\", but $repo sends \"$expected\": the CI roles would refuse every token"
+    info "GitHub OIDC subject: $oidc_prefix"
+  fi
+else
+  info "gh is not available: github_oidc_subject_prefix is not compared with GitHub"
+fi
+
+# The app root's settings that must agree with the other roots. Checked now, not after a 20-minute infra apply.
+if [ "$with_app" = true ]; then
+  # The frontend deploy role trusts the same GitHub subject as the CI roles of infra
+  [ "$(tfvar "$APP/terraform.tfvars" github_oidc_subject_prefix)" = "$oidc_prefix" ] \
+    || fail "github_oidc_subject_prefix differs in terraform/app and terraform/infra: the deploy role would refuse GitHub's tokens"
+  # CloudFront reaches the API through a VPC origin: that needs an INTERNAL load balancer
+  grep -Eq '^[[:space:]]*scheme[[:space:]]*=[[:space:]]*"internal"' "$PLATFORM/terraform.tfvars" \
+    || fail "the app needs the platform's Gateway internal: set gateway.scheme = \"internal\" in terraform/platform/terraform.tfvars"
+  # The app's Kubernetes side (Deployments, ExternalSecrets, Jobs) is deployed by Argo CD from git: without
+  # GitOps nothing would run it (this project has no push deploy, unlike the helpdesk project)
+  [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_gitops)" = "true" ] \
+    || fail "the app is deployed by Argo CD: set enable_gitops = true in terraform/platform/terraform.tfvars"
+fi
+
+# Elastic IPs: one per NAT gateway, and the quota (5 per region by default) is shared by the whole AWS account.
+# Ours (tag Project) do not count: on a re-run they already exist.
+nat_count=$(tfvar_raw "$INFRA/terraform.tfvars" az_count)
+[ "$(tfvar_raw "$INFRA/terraform.tfvars" single_nat_gateway)" = "true" ] && nat_count=1
+eip_used=$(aws ec2 describe-addresses --region "$region" --query 'length(Addresses)' --output text)
+eip_ours=$(aws ec2 describe-addresses --region "$region" --filters "Name=tag:Project,Values=$project" \
+  --query 'length(Addresses)' --output text)
+eip_quota=$(aws service-quotas get-service-quota --region "$region" --service-code ec2 --quota-code L-0263D0A3 \
+  --query 'Quota.Value' --output text 2> /dev/null || echo 5)
+eip_free=$(( ${eip_quota%.*} - eip_used + eip_ours ))
+[ "$eip_free" -ge "$nat_count" ] \
+  || fail "only $eip_free Elastic IP(s) free in $region (quota ${eip_quota%.*}, used $eip_used), the NAT gateways need $nat_count"
+info "Elastic IPs: $nat_count needed, $eip_free free in $region"
+
+# Spot nodes need the account-wide service-linked role AWSServiceRoleForEC2Spot before the first spot launch.
+# Karpenter's policy may not create it (by design): without it every node silently falls back to on-demand
+# (live test 2). One-time and free; teardown.sh does not delete it.
+if [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_karpenter)" = "true" ] \
+  && grep -E '^[[:space:]]*capacity_types[[:space:]]*=' "$PLATFORM/terraform.tfvars" | grep -q '"spot"'; then
+  if aws iam get-role --role-name AWSServiceRoleForEC2Spot > /dev/null 2>&1; then
+    info "EC2 Spot service-linked role: exists"
+  elif confirm "The EC2 Spot service-linked role is missing: Karpenter could launch on-demand nodes only. Create it now (one-time, account-wide, free)?"; then
+    aws iam create-service-linked-role --aws-service-name spot.amazonaws.com > /dev/null
+    info "EC2 Spot service-linked role: created"
+  else
+    warn "no EC2 Spot service-linked role: Karpenter launches on-demand nodes only (more expensive)"
+  fi
+fi
+
+# CI plans with an uploaded COPY of the infra tfvars: warn if the local file changed since then
+check_ci_tfvars_copy
+
+log "Cost (scripts/cost-estimate.sh: from the switches in the tfvars, prices of live test 2)"
+"$SCRIPT_DIR/cost-estimate.sh"
+if cost_guardian_installed; then
+  info "cost guardian: installed (it mails you if the environment is left running)"
+else
+  warn "the cost guardian is not installed: nothing warns you if you forget the teardown (./scripts/cost-guardian.sh apply)"
+fi
+warn "this creates billed AWS resources. When you are done: ./scripts/teardown.sh"
+confirm "Build the whole environment now?" || exit 0
+
+# ---------- 1. bootstrap: the state bucket (local state) ----------
+tf bootstrap init -input=false
+tf_apply bootstrap
+bucket=$(tf bootstrap output -raw state_bucket_name)
+
+# ---------- Switch infra and platform to the remote state ----------
+remote_roots=(infra platform)
+[ "$with_app" = true ] && remote_roots+=(app)
+log "Remote state for ${remote_roots[*]} (bucket from the bootstrap output)"
+for root in "${remote_roots[@]}"; do
+  dir="$TF_DIR/$root"
+  if [ -f "$dir/backend_override.tf" ]; then
+    # Local mode is for plans only. If something was APPLIED in it, deleting the override would lose
+    # that state and leave the resources orphaned in AWS: stop instead.
+    if [ -f "$dir/terraform.tfstate" ] && [ "$(jq '.resources | length' "$dir/terraform.tfstate")" -gt 0 ]; then
+      fail "$dir/terraform.tfstate has resources: something was applied in local mode. Destroy it there first."
+    fi
+    rm -f "$dir/backend_override.tf" "$dir/terraform.tfstate" "$dir/terraform.tfstate.backup"
+    info "$root: local backend override removed"
+  fi
+
+  # backend.hcl is derived data (git-ignored): written here, not copied by hand
+  cat > "$dir/backend.hcl" << EOF2
+# Generated by scripts/apply-all.sh from the outputs of terraform/bootstrap (git-ignored).
+bucket = "$bucket"
+region = "$region"
+EOF2
+  tf "$root" init -input=false -reconfigure -backend-config=backend.hcl
+done
+
+# ---------- 2. infra: VPC, EKS, node group, access entries, add-ons, ECR, CI roles (~20 minutes) ----------
+tf_apply infra
+cluster=$(tf infra output -raw cluster_name)
+info "elapsed: $(elapsed)"
+
+platform_cluster=$(tfvar "$PLATFORM/terraform.tfvars" cluster_name)
+[ "$platform_cluster" = "$cluster" ] \
+  || fail "cluster_name in terraform/platform/terraform.tfvars ($platform_cluster) differs from the infra output ($cluster)"
+
+log "kubectl for $cluster"
+aws eks update-kubeconfig --name "$cluster" --region "$region" --alias "$cluster"
+kubectl wait --for=condition=Ready nodes --all --timeout=10m
+
+# ---------- 3. GitHub Actions (optional): the CI roles exist only now ----------
+if command -v gh > /dev/null && confirm "Connect GitHub Actions now (scripts/github-ci-secrets.sh)?"; then
+  "$SCRIPT_DIR/github-ci-secrets.sh"
+fi
+
+# ---------- 4. platform: LB controller, Karpenter, Envoy Gateway, gp3 ----------
+tf_apply platform
+
+log "Waiting for the platform components"
+kubectl -n kube-system rollout status deployment/aws-load-balancer-controller --timeout=5m
+if [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_karpenter)" = "true" ]; then
+  kubectl -n kube-system rollout status deployment/karpenter --timeout=5m
+fi
+kubectl -n envoy-gateway-system rollout status deployment/envoy-gateway --timeout=5m
+
+gateway=$(kubectl -n gateway get gateway -o jsonpath='{.items[0].metadata.name}')
+kubectl -n gateway wait "gateway/$gateway" --for=condition=Programmed --timeout=10m
+address=$(kubectl -n gateway get gateway "$gateway" -o jsonpath='{.status.addresses[0].value}')
+
+# ---------- 5. app: the project's own AWS parts (only with terraform/app/terraform.tfvars) ----------
+# After the platform, because it READS what the platform made: the cluster (data "aws_eks_cluster") and the
+# Gateway's NLB (data "aws_lb", by the LB controller's tags). The NLB exists once the Gateway is Programmed.
+# Argo CD is already running by now: the app's manifests in git that need this root (the ExternalSecrets need
+# the External Secrets CRDs and the ClusterSecretStore) fail their first sync and succeed on a later one.
+if [ "$with_app" = true ]; then
+  app_cluster=$(tfvar "$APP/terraform.tfvars" cluster_name)
+  [ "$app_cluster" = "$cluster" ] \
+    || fail "cluster_name in terraform/app/terraform.tfvars ($app_cluster) differs from the infra output ($cluster)"
+  info "the app root takes 20-30 minutes: RDS ~10, the CloudFront distribution and its VPC origin 10-15"
+  tf_apply app
+  info "elapsed: $(elapsed)"
+
+  # The frontend deploy needs this root's outputs (its role, the bucket, the distribution):
+  # github-ci-secrets.sh copies them to the production environment. Step 3 ran before this root existed.
+  if command -v gh > /dev/null && confirm "Connect the frontend deploy to GitHub now (scripts/github-ci-secrets.sh again)?"; then
+    "$SCRIPT_DIR/github-ci-secrets.sh"
+  else
+    info "later: ./scripts/github-ci-secrets.sh (once terraform/app is applied it also sets the deploy's values)"
+  fi
+fi
+
+# ---------- 6. Summary ----------
+log "Done in $(elapsed)"
+kubectl get nodes -o wide
+echo
+echo "Pods that are not Running / Completed (should be empty):"
+kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded
+echo
+if [ "$(gateway_scheme "$gateway")" = "internal" ]; then
+  # An internal NLB has private addresses only: it answers only inside the VPC (the smoke test calls it from a pod)
+  info "Gateway '$gateway': http://$address  (internal: reachable only inside the VPC)"
+else
+  info "Gateway '$gateway': http://$address  (DNS of a new NLB can take a few minutes)"
+fi
+# The optional stacks have no public endpoint: how to reach them (the commands are Terraform outputs)
+if [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_observability)" = "true" ]; then
+  info "Grafana: $(tf platform output -raw grafana_port_forward)   (user admin, password: terraform -chdir=terraform/platform output -raw grafana_admin_password)"
+fi
+if [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_gitops)" = "true" ]; then
+  info "Argo CD: $(tf platform output -raw argocd_port_forward)   (user admin, password: $(tf platform output -raw argocd_admin_password_command))"
+fi
+if [ "$with_app" = true ]; then
+  info "The app: $(tf app output -raw frontend_url)   (empty until the first frontend deploy, phase F)"
+  info "First admin's password: aws secretsmanager get-secret-value --secret-id $(tf app output -raw app_secret_name) --query SecretString --output text | jq -r .ADMIN_PASSWORD"
+fi
+info "Next: ./scripts/smoke-test.sh, and at the end ./scripts/teardown.sh"
+```
+
+`scripts/teardown.sh`
+
+```bash
+#!/usr/bin/env bash
+# ==========================================================================================
+# Destroy the whole environment, including what is NOT in the Terraform state.
+# The order matters: what a controller created must be deleted while that controller still runs.
+#
+#   1. GitHub CI off (CI_AWS_ENABLED=false, secrets deleted)
+#   2. Argo CD applications deleted     -> (if GitOps is on) Argo CD deletes what it deployed, and cannot recreate it
+#      project namespaces deleted       -> PVCs (EBS CSI deletes the volumes), LoadBalancer Services
+#                                          and routes (the LB controller deletes the load balancers)
+#  2b. terraform destroy app           -> (if the project's root has a state) the project's AWS parts, while
+#                                          what they read still exists: the cluster, the Gateway's NLB (the VPC
+#                                          origin), the VPC (RDS). After step 2, unlike the helpdesk project: with
+#                                          GitOps the app's namespace is Argo CD's, so its Applications go first;
+#                                          before step 4, which deletes the NLB. ~15-25 minutes
+#   3. Karpenter NodePools deleted      -> wait until Karpenter has terminated its EC2 instances (md 13.4)
+#   4. Gateways deleted                 -> Envoy removes its LoadBalancer Service, the LB controller deletes the
+#                                          NLB AND its security groups: wait until all of them are gone
+#   5. terraform destroy platform       -> the LB controller itself goes only now
+#   6. leftover check                   -> load balancers / Karpenter instances / LB controller security groups
+#                                          would block the VPC delete (security groups: deleted here)
+#   7. terraform destroy infra
+#   8. bootstrap: prevent_destroy switched off by a temporary override file, then destroy (bucket emptied)
+#   9. local: kubeconfig entry removed, backend_override.tf copied back (local mode again, backend.hcl stays)
+#  10. report: what still costs money (instances, volumes, NAT gateways, Elastic IPs, load balancers)
+#
+# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes, ~40-50 with the
+# app root: RDS and the CloudFront VPC origin are slow to delete).
+# Safe to run again after a failure: every step skips what is already gone.
+#
+# Usage:  ./scripts/teardown.sh
+# ==========================================================================================
+source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
+BOOTSTRAP="$TF_DIR/bootstrap"
+# monitoring (phase 8): its PVCs are deleted when Terraform deletes the namespace, while the EBS CSI driver
+# still runs; step 6 waits until their volumes are gone.
+# argocd (phase 9): Terraform deletes it in step 5; its applications are deleted at the start of step 2.
+# The same list (+ argocd) is the AppProject's deny list: terraform/platform/modules/gitops/apps.tf
+# external-secrets: the app root's (terraform/app/external-secrets.tf); its own destroy removes it in step 2b.
+KEEP_NAMESPACES="default kube-system kube-public kube-node-lease gateway envoy-gateway-system monitoring argocd external-secrets"
+TEARDOWN_OVERRIDE="$BOOTSTRAP/zz_teardown_override.tf" # *_override.tf: git-ignored
+
+require_tools terraform aws kubectl jq git
+require_aws
+
+project=$(tfvar "$BOOTSTRAP/terraform.tfvars" project_name)
+owner=$(tfvar "$BOOTSTRAP/terraform.tfvars" owner)
+region=$(tfvar "$BOOTSTRAP/terraform.tfvars" region)
+account=$(aws sts get-caller-identity --query Account --output text)
+cluster=$(tf infra output -raw cluster_name 2> /dev/null || echo "$project-eks") # infra main.tf: <project>-eks
+
+# What the LB controller created for THIS cluster: it tags it elbv2.k8s.aws/cluster=<cluster>. Not the tagging
+# API: that one still lists deleted resources for minutes, and a wait loop on it would never end.
+lbc_load_balancers() {
+  local arns
+  # shellcheck disable=SC2016 # the backticks are a JMESPath literal, not a shell expansion
+  arns=$(aws elbv2 describe-load-balancers --region "$region" \
+    --query 'LoadBalancers[?starts_with(LoadBalancerName, `k8s-`)].LoadBalancerArn' --output text)
+  [ -n "$arns" ] || return 0
+  # shellcheck disable=SC2086 # one argument per ARN
+  aws elbv2 describe-tags --region "$region" --resource-arns $arns \
+    --query "TagDescriptions[?Tags[?Key=='elbv2.k8s.aws/cluster' && Value=='$cluster']].ResourceArn" --output text
+}
+lbc_security_groups() {
+  aws ec2 describe-security-groups --region "$region" --filters "Name=tag:elbv2.k8s.aws/cluster,Values=$cluster" \
+    --query 'SecurityGroups[].GroupId' --output text
+}
+
+log "Teardown of project '$project' in $region (cluster $cluster)"
+warn "this deletes EVERYTHING: cluster, VPC, ECR images, the Terraform state bucket"
+read -r -p "Type the project name to confirm: " answer
+[ "$answer" = "$project" ] || fail "not confirmed: nothing was deleted"
+
+# ---------- 1. GitHub CI off ----------
+log "1. GitHub CI off"
+if command -v gh > /dev/null && gh auth status > /dev/null 2>&1; then
+  "$SCRIPT_DIR/github-ci-secrets.sh" --disable || warn "could not switch off CI: run ./scripts/github-ci-secrets.sh --disable later"
+else
+  warn "gh is not available: switch off CI later with ./scripts/github-ci-secrets.sh --disable"
+fi
+
+# The state bucket: every destroy below needs it (the app root's state too). Looked up once, here.
+bucket_exists=false
+if [ -f "$TF_DIR/infra/backend.hcl" ]; then
+  bucket=$(tfvar "$TF_DIR/infra/backend.hcl" bucket)
+  aws s3api head-bucket --bucket "$bucket" > /dev/null 2>&1 && bucket_exists=true
+fi
+
+cluster_exists=false
+aws eks describe-cluster --name "$cluster" --region "$region" > /dev/null 2>&1 && cluster_exists=true
+
+if [ "$cluster_exists" = true ]; then
+  aws eks update-kubeconfig --name "$cluster" --region "$region" --alias "$cluster" > /dev/null
+
+  # ---------- 2. Project namespaces: while the EBS CSI driver and the LB controller still run ----------
+  log "2. Project namespaces (PVCs, load balancers, routes)"
+  # GitOps (phase 9): Argo CD would recreate the namespaces deleted below (selfHeal), so its applications go first.
+  # Deleting the ApplicationSet deletes its Applications; their finalizer makes Argo CD delete what they deployed.
+  # This needs a RUNNING Argo CD: after step 5 nobody could remove the finalizers.
+  if kubectl get crd applicationsets.argoproj.io > /dev/null 2>&1; then
+    info "Argo CD: deleting the ApplicationSets and Applications (and what they deployed)"
+    kubectl delete applicationsets.argoproj.io --all --all-namespaces --wait=false
+    kubectl delete applications.argoproj.io --all --all-namespaces --wait=false # also any made by hand
+    # Normally gone in seconds. One that stays has a finalizer Argo CD does not act on (live test 2: the name
+    # from before Argo CD 3 is ignored, the Application stays "Deleting" forever). Its finalizers are removed:
+    # the namespaces below are deleted anyway, together with what the Application deployed.
+    if ! kubectl wait applications.argoproj.io --all --all-namespaces --for=delete --timeout=3m > /dev/null 2>&1; then
+      for app in $(kubectl get applications.argoproj.io --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{end}'); do
+        warn "Argo CD did not delete the Application $app in 3 minutes: removing its finalizers (check the finalizer name, notes: live test 2)"
+        kubectl -n "${app%%/*}" patch applications.argoproj.io "${app#*/}" --type merge -p '{"metadata":{"finalizers":null}}'
+      done
+    fi
+  fi
+  for ns in $(kubectl get namespaces -o jsonpath='{.items[*].metadata.name}'); do
+    [[ " $KEEP_NAMESPACES " == *" $ns "* ]] && continue
+    info "deleting namespace $ns"
+    kubectl delete namespace "$ns" --timeout=10m
+  done
+  # The default namespace is kept, but its PVCs and LoadBalancer Services go too
+  kubectl -n default delete pvc --all --timeout=5m
+  for svc in $(kubectl -n default get services -o jsonpath='{range .items[?(@.spec.type=="LoadBalancer")]}{.metadata.name}{" "}{end}'); do
+    kubectl -n default delete service "$svc" --timeout=5m
+  done
+
+  # ---------- 2b. app: the project's own AWS parts, before anything they read is deleted ----------
+  # The app root READS the cluster, the Gateway's NLB and the VPC (data sources), and builds on them: RDS in the
+  # private subnets, a CloudFront VPC origin on the NLB, an ingress rule on the cluster security group, Pod
+  # Identity associations, the External Secrets operator. So it goes before the Gateways (step 4):
+  #   - its data sources must still find the cluster and the NLB, or its destroy cannot even plan;
+  #   - RDS and the CloudFront VPC origin's network interfaces would block the VPC delete (step 7);
+  #   - a VPC origin pointing at a deleted NLB is a CloudFront error we never want to debug.
+  app_has_state=false
+  if [ -f "$TF_DIR/app/backend.hcl" ] && [ "$bucket_exists" = true ]; then
+    tf app init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
+    [ -n "$(tf app state list 2> /dev/null)" ] && app_has_state=true
+  fi
+  if [ "$app_has_state" = true ]; then
+    log "2b. terraform destroy: app (RDS, CloudFront and its VPC origin, SQS, secrets, roles, External Secrets)"
+    tf app destroy -input=false -auto-approve
+  else
+    log "2b. app: no state (or no app root), skipped"
+  fi
+
+  # ---------- 3. Karpenter: its nodes are not in the state ----------
+  if kubectl get nodepools > /dev/null 2>&1; then
+    log "3. Karpenter: NodePools deleted, waiting for its EC2 instances to terminate"
+    kubectl delete nodepools --all --timeout=10m
+  else
+    log "3. Karpenter: not installed, skipped"
+  fi
+
+  # ---------- 4. Gateways: while the LB controller still runs ----------
+  # Live test 2026-12-14: the platform destroy removed the LB controller right after the NLB, before it had
+  # deleted the NLB's security groups. They stayed in the VPC, and the VPC delete waited until they were
+  # deleted by hand. Deleting the Gateway (not the Service: Envoy would recreate it) lets the controllers
+  # clean up in order: Envoy deletes its LoadBalancer Service, the LB controller the NLB and the security groups.
+  if kubectl get crd gateways.gateway.networking.k8s.io > /dev/null 2>&1; then
+    log "4. Gateways deleted, waiting for the LB controller to delete the load balancers and security groups"
+    kubectl delete gateways.gateway.networking.k8s.io --all --all-namespaces --timeout=5m
+    for _ in $(seq 1 40); do # up to 10 minutes: the NLB's network interfaces are released slowly
+      [ -z "$(lbc_load_balancers)$(lbc_security_groups)" ] && break
+      sleep 15
+    done
+  else
+    log "4. Gateway API not installed, skipped"
+  fi
+else
+  # Without the cluster the app root's data sources cannot plan a destroy; its RDS and VPC origin would then
+  # block the VPC delete. Stop here instead of failing 20 minutes later in step 7.
+  if [ -f "$TF_DIR/app/backend.hcl" ] && [ "$bucket_exists" = true ]; then
+    tf app init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
+    [ -z "$(tf app state list 2> /dev/null)" ] \
+      || fail "terraform/app still has resources, but the cluster is gone: its data sources cannot plan a destroy (delete them by hand: RDS, CloudFront, then run this again)"
+  fi
+  log "2-4. Cluster $cluster not found: in-cluster cleanup skipped"
+fi
+
+karpenter_instances() { # running or starting Karpenter instances of this cluster
+  aws ec2 describe-instances --region "$region" \
+    --filters "Name=tag-key,Values=karpenter.sh/nodepool" \
+              "Name=tag:kubernetes.io/cluster/$cluster,Values=owned" \
+              "Name=instance-state-name,Values=pending,running,stopping,shutting-down" \
+    --query 'Reservations[].Instances[].InstanceId' --output text
+}
+for _ in $(seq 1 40); do # up to 10 minutes
+  [ -z "$(karpenter_instances)" ] && break
+  sleep 15
+done
+
+# ---------- 5. platform ----------
+if [ "$cluster_exists" = true ] && [ "$bucket_exists" = true ]; then
+  log "5. terraform destroy: platform"
+  tf platform init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
+  tf platform destroy -input=false -auto-approve
+else
+  log "5. platform: cluster or state bucket not found, skipped"
+fi
+
+# ---------- 6. Leftovers that would block the VPC delete ----------
+log "6. Leftover check"
+lbs=$(lbc_load_balancers)
+[ -z "$lbs" ] || fail "load balancers of the LB controller are still there (delete them, then run this again): $lbs"
+instances=$(karpenter_instances)
+[ -z "$instances" ] || fail "Karpenter instances are still running (terminate them, then run this again): $instances"
+# Only OUR volumes (the EBS CSI driver puts Project and Owner on them, see the addon settings), so in a
+# shared AWS account nobody else's volumes are listed
+# The EBS CSI driver deletes a volume a few seconds AFTER its PVC is gone (e.g. Prometheus and Loki, when
+# Terraform deleted the monitoring namespace): wait for that, so only real leftovers are reported
+volumes=""
+for _ in $(seq 1 12); do # up to 3 minutes
+  volumes=$(aws ec2 describe-volumes --region "$region" \
+    --filters "Name=tag:Project,Values=$project" "Name=tag:Owner,Values=$owner" "Name=status,Values=available,deleting" \
+    --query 'Volumes[].VolumeId' --output text)
+  [ -z "$volumes" ] && break
+  sleep 15
+done
+[ -z "$volumes" ] || warn "unattached volumes of $project (billed, check and delete them): $volumes"
+info "no load balancers, no Karpenter instances"
+
+# Security groups of the LB controller: normally gone after step 4. After an interrupted run (or if the
+# controller was already gone) we delete them: the tag says they belong to THIS cluster, nobody else's.
+# A security group can be deleted only when no network interface uses it any more: retry for a while.
+for sg in $(lbc_security_groups); do
+  for _ in $(seq 1 20); do # up to 5 minutes per security group
+    aws ec2 delete-security-group --region "$region" --group-id "$sg" > /dev/null 2>&1 && break
+    sleep 15
+  done
+done
+sgs=$(lbc_security_groups)
+[ -z "$sgs" ] || fail "security groups of the LB controller are still in use, the VPC cannot be deleted: $sgs"
+info "no security groups of the LB controller"
+
+# ---------- 7. infra ----------
+if [ "$bucket_exists" = true ]; then
+  log "7. terraform destroy: infra (~15 minutes)"
+  tf infra init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
+  tf infra destroy -input=false -auto-approve
+else
+  log "7. infra: state bucket not found, skipped"
+fi
+
+# ---------- 8. bootstrap: the state bucket ----------
+# prevent_destroy cannot take a variable, and the code must not be edited. An override file can change
+# lifecycle arguments, so a temporary one turns the protection off and lets Terraform empty the bucket
+# (force_destroy deletes every object VERSION too). The trap removes it even if a step fails.
+tf bootstrap init -input=false > /dev/null
+if tf bootstrap state list 2> /dev/null | grep -qx 'aws_s3_bucket.tfstate'; then
+  log "8. terraform destroy: bootstrap (state bucket)"
+  # shellcheck disable=SC2064 # expand the path now
+  trap "rm -f '$TEARDOWN_OVERRIDE'" EXIT
+  cat > "$TEARDOWN_OVERRIDE" << 'EOF2'
+# Temporary, written and deleted by scripts/teardown.sh: allows destroying the state bucket.
+resource "aws_s3_bucket" "tfstate" {
+  force_destroy = true
+  lifecycle {
+    prevent_destroy = false
+  }
+}
+EOF2
+  tf bootstrap apply -input=false -auto-approve -target=aws_s3_bucket.tfstate # force_destroy into the state
+  tf bootstrap destroy -input=false -auto-approve
+  rm -f "$TEARDOWN_OVERRIDE"
+else
+  log "8. bootstrap: no state bucket in the state, skipped"
+fi
+
+# ---------- 9. Local files ----------
+log "9. Local files"
+cluster_arn="arn:aws:eks:$region:$account:cluster/$cluster"
+kubectl config delete-context "$cluster" > /dev/null 2>&1 || true
+kubectl config delete-cluster "$cluster_arn" > /dev/null 2>&1 || true
+kubectl config delete-user "$cluster_arn" > /dev/null 2>&1 || true
+info "kubeconfig entries of $cluster removed"
+for root in infra platform app; do
+  [ -f "$TF_DIR/$root/backend_override.tf.example" ] || continue # app: only in a project repository
+  cp "$TF_DIR/$root/backend_override.tf.example" "$TF_DIR/$root/backend_override.tf"
+done
+info "backend_override.tf copied back (infra, platform, app if it exists): local mode (plans only)."
+info "backend.hcl stays: the bucket name is deterministic, the next apply-all.sh creates the same bucket."
+info "Before a local plan: terraform init -reconfigure (in terraform/infra or terraform/platform)."
+
+# ---------- 10. Report: what would still cost money ----------
+# Exact checks first (the tagging API below lags: it still lists resources deleted minutes ago).
+# EC2 instances by eks:cluster-name too: EKS puts it on every node, so they are found even without our tags.
+log "10. What still costs money in $region"
+leftovers=0
+report() { # report <what> <ids>
+  # Empty, or "None": the AWS CLI's text output for a query that found nothing (a list that is absent). Both mean
+  # "nothing left" (the helpdesk project's live test warned about "None").
+  if [ -z "$2" ] || [ "$2" = "None" ]; then return 0; fi
+  warn "$1 still there: $2"
+  leftovers=1
+}
+active='Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down'
+report "EC2 instances (Project tag)" "$(aws ec2 describe-instances --region "$region" --filters "Name=tag:Project,Values=$project" "$active" \
+  --query 'Reservations[].Instances[].InstanceId' --output text)"
+report "EC2 instances (eks:cluster-name)" "$(aws ec2 describe-instances --region "$region" --filters "Name=tag:eks:cluster-name,Values=$cluster" "$active" \
+  --query 'Reservations[].Instances[].InstanceId' --output text)"
+report "EBS volumes" "$(aws ec2 describe-volumes --region "$region" --filters "Name=tag:Project,Values=$project" \
+  --query 'Volumes[].VolumeId' --output text)"
+report "NAT gateways" "$(aws ec2 describe-nat-gateways --region "$region" --filter "Name=tag:Project,Values=$project" \
+  "Name=state,Values=pending,available,deleting" --query 'NatGateways[].NatGatewayId' --output text)"
+report "Elastic IPs" "$(aws ec2 describe-addresses --region "$region" --filters "Name=tag:Project,Values=$project" \
+  --query 'Addresses[].AllocationId' --output text)"
+report "load balancers" "$(lbc_load_balancers)"
+# The app root's parts, by their names (terraform/app: <project>-db, <project>-feedback..., "<project>: ..." comment)
+report "RDS instances" "$(aws rds describe-db-instances --region "$region" \
+  --query "DBInstances[?starts_with(DBInstanceIdentifier, '$project-')].DBInstanceIdentifier" --output text)"
+report "CloudFront distributions" "$(aws cloudfront list-distributions \
+  --query "DistributionList.Items[?starts_with(Comment, '$project:')].Id" --output text)"
+report "SQS queues" "$(aws sqs list-queues --region "$region" --queue-name-prefix "$project-" --query 'QueueUrls' --output text)"
+report "Secrets Manager secrets" "$(aws secretsmanager list-secrets --region "$region" \
+  --filters "Key=name,Values=$project/" --query 'SecretList[].Name' --output text)"
+report "EKS cluster" "$(aws eks list-clusters --region "$region" --query "clusters[?@=='$cluster']" --output text)"
+[ "$leftovers" = 0 ] && info "nothing that costs money"
+
+# The cost guardian's own resources (Component=cost-guardian) are left out: they stay on purpose
+left=$(aws resourcegroupstaggingapi get-resources --region "$region" \
+  --tag-filters "Key=Project,Values=$project" "Key=Owner,Values=$owner" --output json \
+  | jq -r '.ResourceTagMappingList[] | select(any(.Tags[]; .Key == "Component" and .Value == "cost-guardian") | not) | .ResourceARN')
+if [ -n "$left" ]; then
+  # Usually deleted ones: the tagging API forgets them only after a while (up to an hour)
+  info "the tagging API still lists $(wc -l <<< "$left") resource(s) (usually already deleted, checked above):"
+  while IFS= read -r arn; do info "    $arn"; done <<< "$left"
+fi
+if cost_guardian_installed; then
+  info "the cost guardian still runs (a few cents a month); done for longer? ./scripts/cost-guardian.sh destroy"
+fi
+log "Teardown done in $(elapsed)"
+```
+
+`scripts/github-ci-secrets.sh`
+
+```bash
+#!/usr/bin/env bash
+# ==========================================================================================
+# Connect GitHub Actions to the AWS environment (or disconnect it).
+# Run it AFTER the first local infra apply: the CI roles are created by that apply (md 10.2).
+# Idempotent: run it again after a change in terraform/infra/terraform.tfvars, the secret is a COPY.
+# Needs: gh (admin on the repo), terraform (infra and bootstrap initialized), jq.
+#
+# Usage:
+#   ./scripts/github-ci-secrets.sh             # set the secrets, then CI_AWS_ENABLED=true
+#   ./scripts/github-ci-secrets.sh --disable   # CI_AWS_ENABLED=false, delete the secrets (teardown.sh calls it)
+#
+#   Repository secrets (jobs WITHOUT an environment, the OIDC sub must stay ...:pull_request / ...:ref:...):
+#     AWS_ROLE_PLAN_ARN, AWS_ROLE_ECR_PUSH_ARN, STATE_BUCKET, INFRA_TFVARS
+#   Environment secrets of `production` (only the approved apply job can read them):
+#     AWS_ROLE_APPLY_ARN, STATE_BUCKET, INFRA_TFVARS
+#   Repository variables: INFRA_TFVARS_SHA256 (the hash of the uploaded tfvars), CI_AWS_ENABLED
+#   The frontend deploy (only once terraform/app is applied: run this script again after it; apply-all.sh offers it):
+#     environment secrets of `production`: AWS_ROLE_FRONTEND_ARN, FRONTEND_BUCKET
+#     environment variable of `production`: CLOUDFRONT_DISTRIBUTION_ID
+#   No backend deploy values, unlike the helpdesk project: Argo CD deploys the backend from git.
+# ==========================================================================================
+source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
+ENVIRONMENT="production"
+REPO_SECRETS=(AWS_ROLE_PLAN_ARN AWS_ROLE_ECR_PUSH_ARN STATE_BUCKET INFRA_TFVARS)
+ENV_SECRETS=(AWS_ROLE_APPLY_ARN STATE_BUCKET INFRA_TFVARS)
+# The frontend deploy (phase F): environment-level, so only the approved deploy job reads them
+APP_ENV_SECRETS=(AWS_ROLE_FRONTEND_ARN FRONTEND_BUCKET)
+APP_ENV_VARIABLES=(CLOUDFRONT_DISTRIBUTION_ID)
+
+require_tools gh jq git terraform
+require_gh
+REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+echo "Repository: $REPO"
+
+# ---------- --disable ----------
+if [ "${1:-}" = "--disable" ]; then
+  log "CI_AWS_ENABLED=false: the AWS jobs are skipped from now on"
+  gh variable set CI_AWS_ENABLED --repo "$REPO" --body false
+
+  log "Deleting the CI secrets (after a teardown the ARNs and the bucket do not exist any more)"
+  for secret in "${REPO_SECRETS[@]}"; do
+    if gh secret delete "$secret" --repo "$REPO" 2> /dev/null; then
+      info "deleted $secret"
+    else
+      info "$secret: was not set"
+    fi
+  done
+  for secret in "${ENV_SECRETS[@]}"; do
+    if gh secret delete "$secret" --env "$ENVIRONMENT" --repo "$REPO" 2> /dev/null; then
+      info "deleted $secret ($ENVIRONMENT)"
+    else
+      info "$secret ($ENVIRONMENT): was not set"
+    fi
+  done
+  for secret in "${APP_ENV_SECRETS[@]}"; do
+    gh secret delete "$secret" --env "$ENVIRONMENT" --repo "$REPO" 2> /dev/null && info "deleted $secret ($ENVIRONMENT)" || true
+  done
+  for variable in "${APP_ENV_VARIABLES[@]}"; do
+    gh variable delete "$variable" --env "$ENVIRONMENT" --repo "$REPO" 2> /dev/null \
+      && info "deleted $variable ($ENVIRONMENT)" || true
+  done
+  gh variable delete INFRA_TFVARS_SHA256 --repo "$REPO" 2> /dev/null && info "deleted INFRA_TFVARS_SHA256" || true
+  exit 0
+fi
+[ $# -eq 0 ] || fail "unknown argument: $1 (only --disable is allowed)"
+
+# ---------- Read the values (from the Terraform state and the local tfvars) ----------
+log "Reading the CI role ARNs (terraform/infra output) and the state bucket (terraform/bootstrap output)"
+roles=$(tf infra output -json ci_role_arns 2> /dev/null) || fail "no ci_role_arns output: apply terraform/infra first"
+plan_arn=$(jq -r '.plan' <<< "$roles")
+apply_arn=$(jq -r '.apply' <<< "$roles")
+ecr_push_arn=$(jq -r '."ecr-push"' <<< "$roles")
+for arn in "$plan_arn" "$apply_arn" "$ecr_push_arn"; do
+  [[ "$arn" == arn:aws:iam::* ]] || fail "unexpected role ARN in ci_role_arns: $arn"
+done
+
+bucket=$(tf bootstrap output -raw state_bucket_name 2> /dev/null) || fail "no state_bucket_name output: apply terraform/bootstrap first"
+tfvars="$INFRA_TFVARS_FILE"
+[ -f "$tfvars" ] || fail "$tfvars not found"
+info "roles: plan, apply, ecr-push; bucket and tfvars found (values are not printed)"
+
+# ---------- Set them ----------
+log "Repository secrets: $(IFS=' '; echo "${REPO_SECRETS[*]}")"
+gh secret set AWS_ROLE_PLAN_ARN     --repo "$REPO" --body "$plan_arn"
+gh secret set AWS_ROLE_ECR_PUSH_ARN --repo "$REPO" --body "$ecr_push_arn"
+gh secret set STATE_BUCKET          --repo "$REPO" --body "$bucket"
+gh secret set INFRA_TFVARS          --repo "$REPO" < "$tfvars" # the whole file, from stdin
+
+log "Environment secrets of '$ENVIRONMENT': $(IFS=' '; echo "${ENV_SECRETS[*]}")"
+gh secret set AWS_ROLE_APPLY_ARN --env "$ENVIRONMENT" --repo "$REPO" --body "$apply_arn"
+gh secret set STATE_BUCKET       --env "$ENVIRONMENT" --repo "$REPO" --body "$bucket"
+gh secret set INFRA_TFVARS       --env "$ENVIRONMENT" --repo "$REPO" < "$tfvars"
+
+# The hash of the uploaded file: scripts compare it with the local file (check_ci_tfvars_copy in common.sh)
+gh variable set INFRA_TFVARS_SHA256 --repo "$REPO" --body "$(tfvars_hash)"
+
+# ---------- The frontend deploy: only if terraform/app has been applied (its outputs exist) ----------
+# The values change with every build of the lab (a new role ARN, bucket, distribution), so they are copied
+# again every time, like the infra ones.
+if app_outputs=$(tf app output -json 2> /dev/null) && [ -n "$(jq -r '.github_frontend_role_arn.value // empty' <<< "$app_outputs")" ]; then
+  app_output() { jq -r --arg name "$1" '.[$name].value' <<< "$app_outputs"; }
+  log "The frontend deploy (terraform/app outputs): secrets and a variable of '$ENVIRONMENT'"
+  gh secret set AWS_ROLE_FRONTEND_ARN --env "$ENVIRONMENT" --repo "$REPO" --body "$(app_output github_frontend_role_arn)"
+  gh secret set FRONTEND_BUCKET       --env "$ENVIRONMENT" --repo "$REPO" --body "$(app_output frontend_bucket_name)"
+  gh variable set CLOUDFRONT_DISTRIBUTION_ID --env "$ENVIRONMENT" --repo "$REPO" \
+    --body "$(app_output cloudfront_distribution_id)"
+else
+  info "terraform/app has no outputs (not applied yet): the frontend deploy gets its values when this script runs after it"
+fi
+
+# Last: the switch. If anything above failed, the AWS jobs stay off.
+log "CI_AWS_ENABLED=true: the AWS jobs run from now on"
+gh variable set CI_AWS_ENABLED --repo "$REPO" --body true
+
+# ---------- Result (names only: secret values can never be read back) ----------
+log "Result"
+echo "Repository secrets:";          gh secret list --repo "$REPO"
+echo "Environment secrets ($ENVIRONMENT):"; gh secret list --env "$ENVIRONMENT" --repo "$REPO"
+echo "Variables:";                   gh variable list --repo "$REPO"
+echo "Environment variables ($ENVIRONMENT):"; gh variable list --env "$ENVIRONMENT" --repo "$REPO"
+```
+
+`scripts/cost-estimate.sh`
+
+```bash
+#!/usr/bin/env bash
+# ==========================================================================================
+# What the environment costs while it runs, from the switches in the tfvars: before a build, or to compare settings.
+# apply-all.sh shows it before it asks. Nothing is created, AWS is not asked: the prices are below.
+#
+# Prices: eu-west-1, measured from the bill of live test 2 (Cost Explorer by usage type, 2026-12-17):
+# cost / quantity for each usage type. Spot: what was paid that day (it moves a little every hour).
+# The database (terraform/app/, if its tfvars exist): AWS list prices, not yet measured on a bill.
+# Not counted: your apps' traffic, data to the internet, CloudWatch logs (the control plane logs fit in the free tier).
+#
+# Usage:  ./scripts/cost-estimate.sh                  the platform as the tfvars describe it
+#         ./scripts/cost-estimate.sh --app-nodes 2    plus 2 Karpenter nodes for the project's own apps
+# ==========================================================================================
+source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
+app_nodes=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --app-nodes) app_nodes="${2:-}"; shift 2 ;;
+    -h | --help) sed -n '3,11p' "$0" | cut -c3-; exit 0 ;;
+    *) fail "unknown argument: $1 (see --help)" ;;
+  esac
+done
+[[ "$app_nodes" =~ ^[0-9]+$ ]] || fail "--app-nodes needs a whole number"
+
+# ---------- Prices (USD, eu-west-1) and sizes ----------
+PRICE_EKS_HOUR=0.10         # EKS-Hours:perCluster
+PRICE_SYSTEM_NODE_HOUR=0.0456 # BoxUsage:t3.medium (the system node group, on-demand)
+PRICE_NAT_HOUR=0.048        # NatGateway-Hours (a started hour is billed in full)
+PRICE_NAT_GB=0.048          # NatGateway-Bytes
+PRICE_IPV4_HOUR=0.005       # PublicIPv4:InUseAddress: every NAT gateway, a public NLB in every zone (not an internal one)
+PRICE_NLB_HOUR=0.0252       # LoadBalancerUsage (an idle NLB uses no LCUs)
+PRICE_GP3_GB_MONTH=0.088    # EBS:VolumeUsage.gp3
+PRICE_SPOT_NODE_HOUR=0.034  # SpotUsage: c5.large 0.040, t8i.medium 0.028 (what Karpenter picked)
+NODE_DISK_GB=24             # Bottlerocket: ~4 GB OS + 20 GB data volume per node
+HOURS_PER_MONTH=730
+PRICE_DB_MICRO_HOUR=0.018   # list price: RDS MySQL db.t4g.micro, Single-AZ
+PRICE_DB_GP3_GB_MONTH=0.127 # list price: RDS gp3 storage (backups up to the database's size are free)
+PRICE_SECRET_MONTH=0.40     # list price: one Secrets Manager secret (3: the database, the app's, the worker's)
+BUILD_NAT_GB="4-9"          # images pulled through the NAT per build (live test 2: 9.1 GB, with node replacements)
+
+INFRA_VARS="$TF_DIR/infra/terraform.tfvars"
+PLATFORM_VARS="$TF_DIR/platform/terraform.tfvars"
+APP_VARS="$TF_DIR/app/terraform.tfvars" # optional: a project's own root (the database)
+for file in "$INFRA_VARS" "$PLATFORM_VARS"; do
+  [ -f "$file" ] || fail "$file not found: copy terraform.tfvars.example and fill it in"
+done
+
+# ---------- The switches ----------
+region=$(tfvar "$INFRA_VARS" region)
+az_count=$(tfvar_raw "$INFRA_VARS" az_count)
+single_nat=$(tfvar_raw "$INFRA_VARS" single_nat_gateway)
+system_nodes=$(tfvar_raw "$INFRA_VARS" desired_size)
+system_type=$(grep -oE 'instance_types[[:space:]]*=[[:space:]]*\[[^]]*\]' "$INFRA_VARS" | grep -oE '"[^"]+"' | head -n 1 | tr -d '"')
+karpenter=$(tfvar_raw "$PLATFORM_VARS" enable_karpenter)
+observability=$(tfvar_raw "$PLATFORM_VARS" enable_observability)
+gitops=$(tfvar_raw "$PLATFORM_VARS" enable_gitops)
+prometheus_gi=$(tfvar_raw "$PLATFORM_VARS" prometheus_volume_gi)
+# gateway.scheme: an internal NLB gets no public IPv4 (a project that reaches it through CloudFront's VPC origin)
+gateway_internal=false
+grep -Eq '^[[:space:]]*scheme[[:space:]]*=[[:space:]]*"internal"' "$PLATFORM_VARS" && gateway_internal=true
+loki_gi=$(tfvar_raw "$PLATFORM_VARS" loki_volume_gi)
+db_class="" db_gb=0
+if [ -f "$APP_VARS" ]; then
+  db_class=$(tfvar "$APP_VARS" db_instance_class)
+  db_gb=$(tfvar_raw "$APP_VARS" db_allocated_storage_gb)
+fi
+
+[ "$single_nat" = "true" ] && nat_count=1 || nat_count=${az_count:-3}
+[ "$karpenter" = "true" ] || app_nodes=0 # without Karpenter the apps run on the system nodes
+[ "$region" = "eu-west-1" ] || warn "the prices are from eu-west-1; $region differs a little (usually by a few percent)"
+[ -z "$db_class" ] || [ "$db_class" = "db.t4g.micro" ] || warn "the database price is for db.t4g.micro, the tfvars ask for $db_class"
+[ "${system_type:-t3.medium}" = "t3.medium" ] || warn "the price is for t3.medium system nodes, the tfvars ask for $system_type"
+
+# The optional stacks run on Karpenter nodes (spot). By their requests (CPU, memory, max 17 pods per medium node):
+# one stack fits on one node, the two together need two (live test 2: c5.large + t8i.medium).
+stack_nodes=0
+[ "$observability" = "true" ] && stack_nodes=$((stack_nodes + 1))
+[ "$gitops" = "true" ] && stack_nodes=$((stack_nodes + 1))
+volumes_gi=0
+[ "$observability" = "true" ] && volumes_gi=$(( ${prometheus_gi:-10} + ${loki_gi:-10} ))
+
+# ---------- The estimate ----------
+# Each line: label, USD per hour; awk does the decimals (bash has none)
+awk -v nodes="${system_nodes:-2}" -v zones="${az_count:-3}" -v nat="$nat_count" -v stack="$stack_nodes" -v apps="$app_nodes" \
+  -v vol="$volumes_gi" -v internal="$gateway_internal" -v obs="$observability" -v gitops="$gitops" -v karpenter="$karpenter" \
+  -v eks="$PRICE_EKS_HOUR" -v sys="$PRICE_SYSTEM_NODE_HOUR" -v nath="$PRICE_NAT_HOUR" -v natgb="$PRICE_NAT_GB" \
+  -v ip="$PRICE_IPV4_HOUR" -v nlb="$PRICE_NLB_HOUR" -v gp3="$PRICE_GP3_GB_MONTH" -v spot="$PRICE_SPOT_NODE_HOUR" \
+  -v disk="$NODE_DISK_GB" -v month="$HOURS_PER_MONTH" -v build="$BUILD_NAT_GB" \
+  -v db_class="$db_class" -v db_gb="${db_gb:-20}" -v dbh="$PRICE_DB_MICRO_HOUR" -v dbgp3="$PRICE_DB_GP3_GB_MONTH" \
+  -v secret="$PRICE_SECRET_MONTH" '
+function line(label, usd) { printf "    %-52s %6.3f USD/h\n", label, usd; total += usd }
+BEGIN {
+  gb_hour = gp3 / month                     # one GB of gp3 for one hour
+  line("EKS control plane", eks)
+  line(sprintf("system nodes: %d x t3.medium + disks", nodes), nodes * (sys + disk * gb_hour))
+  if (internal == "true") line("Gateway: internal NLB (no public IPv4)", nlb)
+  else line(sprintf("Gateway: NLB + %d public IPv4 (one per zone)", zones), nlb + zones * ip)
+  line(sprintf("NAT gateways: %d (+ their public IPv4)", nat), nat * (nath + ip))
+  if (karpenter == "true") {
+    label = "Karpenter: no nodes without a workload"
+    if (stack > 0) label = sprintf("Karpenter: %d spot node(s) for %s", stack, \
+      (obs == "true" && gitops == "true") ? "observability + GitOps" : (obs == "true" ? "observability" : "GitOps"))
+    line(label, stack * (spot + disk * gb_hour))
+  }
+  if (vol > 0) line(sprintf("observability volumes: %d GB gp3", vol), vol * gb_hour)
+  if (db_class != "") line(sprintf("database: RDS %s, %d GB gp3, 3 secrets", db_class, db_gb), \
+    dbh + db_gb * dbgp3 / month + 3 * secret / month)
+  if (apps > 0) line(sprintf("your apps: %d spot node(s) (--app-nodes)", apps), apps * (spot + disk * gb_hour))
+  printf "    %-52s %6.3f USD/h\n", "TOTAL while it runs", total
+  printf "    %-52s %6.2f USD\n", "left running for a day", total * 24
+  split(build, gb, "-")
+  printf "    %-52s %.2f-%.2f USD\n", "once per build: images via the NAT (" build " GB)", gb[1] * natgb, gb[2] * natgb
+}'
+```
+
+`scripts/lib/common.sh`
+
+```bash
+# shellcheck shell=bash
+# ==========================================================================================
+# Shared helpers for scripts/*.sh. Not run on its own: every script loads it with
+#   source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+# Loading it also turns on strict mode in the calling script.
+# ==========================================================================================
+
+# Scripts only, never your terminal: sourced there, strict mode would stay on in the shell, and the first failing
+# command would close the whole terminal (it happened in the helpdesk project's live test). For one helper by hand,
+# use a subshell: bash -c 'source scripts/lib/common.sh && tfvar_raw terraform/infra/terraform.tfvars az_count'
+if [[ $- == *i* ]]; then
+  printf 'scripts/lib/common.sh is for scripts, not an interactive shell. Use a subshell, e.g.\n' >&2
+  printf "  bash -c 'source scripts/lib/common.sh && tfvar_raw terraform/infra/terraform.tfvars az_count'\n" >&2
+  return 1
+fi
+
+set -euo pipefail # stop at the first error, unset variable or failing pipe: never half-done silently
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+TF_DIR="$REPO_ROOT/terraform"
+SCRIPT_DIR="$REPO_ROOT/scripts"
+export REPO_ROOT TF_DIR SCRIPT_DIR
+
+# ---------- Output ----------
+log()  { printf '\n==> %s\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Time since the script started (bash counts SECONDS by itself)
+SECONDS=0
+elapsed() { printf '%dm%02ds' $((SECONDS / 60)) $((SECONDS % 60)); }
+
+# ---------- Checks ----------
+# require_tools terraform aws kubectl ...: stop if one is missing
+require_tools() {
+  local tool
+  for tool in "$@"; do
+    command -v "$tool" > /dev/null || fail "$tool is not installed"
+  done
+}
+require_aws() { aws sts get-caller-identity > /dev/null 2>&1 || fail "the AWS CLI is not logged in (aws sts get-caller-identity failed)"; }
+require_gh()  { gh auth status > /dev/null 2>&1 || fail "gh is not logged in: run gh auth login"; }
+
+# confirm "Question?": 0 (true) only for y / yes, so a plain Enter means NO
+confirm() {
+  local answer
+  read -r -p "$1 [y/N] " answer
+  [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# ---------- tfvars ----------
+# tfvar <file> <name>: the value of a top-level STRING variable:  region = "eu-west-1"  ->  eu-west-1
+tfvar() {
+  sed -nE "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" "$1" | head -n 1
+}
+# tfvar_raw <file> <name>: a value without quotes (bool, number):  enable_karpenter = true  ->  true
+tfvar_raw() {
+  sed -nE "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*([^#[:space:]]+).*/\1/p" "$1" | head -n 1
+}
+
+# ---------- Terraform ----------
+# tf <root> <args...>: terraform in terraform/<root>, from anywhere
+tf() { terraform -chdir="$TF_DIR/$1" "${@:2}"; }
+
+# cost_guardian_installed: true if the cost guardian's LOCAL state has resources (cost-guardian.sh apply on this
+# machine). It does not ask AWS: installed from another machine, or deleted in the console, it is wrong.
+cost_guardian_installed() {
+  jq -e '(.resources // []) | length > 0' "$TF_DIR/account/terraform.tfstate" > /dev/null 2>&1
+}
+
+# tf_apply <root>: plan to a file, show it, ask, then apply EXACTLY that plan (no auto-approve)
+tf_apply() {
+  local root=$1 code
+  log "terraform plan: $root"
+  set +e
+  tf "$root" plan -input=false -detailed-exitcode -out=tfplan
+  code=$?
+  set -e
+  case $code in
+    0) info "$root: no changes"; rm -f "$TF_DIR/$root/tfplan"; return 0 ;;
+    2) ;; # there are changes
+    *) fail "terraform plan failed in $root" ;;
+  esac
+  confirm "Apply this plan to $root?" || fail "stopped by you: nothing was applied in $root"
+  tf "$root" apply -input=false tfplan
+  rm -f "$TF_DIR/$root/tfplan"
+}
+
+# ---------- The CI copy of the infra tfvars ----------
+# github-ci-secrets.sh uploads terraform/infra/terraform.tfvars as the INFRA_TFVARS secret: a COPY.
+# Next to it, it stores the file's SHA-256 in the INFRA_TFVARS_SHA256 repository variable (a secret can
+# never be read back, a hash can be compared). The hash is not reversible: the file is long.
+INFRA_TFVARS_FILE="$TF_DIR/infra/terraform.tfvars"
+
+tfvars_hash() { sha256sum "$INFRA_TFVARS_FILE" | cut -d ' ' -f 1; }
+
+# gh_variable <name>: a repository variable's value, empty if it is not set
+gh_variable() { gh variable list --json name,value --jq ".[] | select(.name == \"$1\") | .value"; }
+
+# check_ci_tfvars_copy: if CI is connected, warn when its copy of the tfvars is older than the local file.
+# Only a warning: updating the copy stays a deliberate step (./scripts/github-ci-secrets.sh).
+check_ci_tfvars_copy() {
+  if ! command -v gh > /dev/null || ! gh auth status > /dev/null 2>&1; then
+    info "gh is not available: the CI copy of the tfvars is not checked"
+    return 0
+  fi
+  if [ "$(gh_variable CI_AWS_ENABLED)" != "true" ]; then
+    info "GitHub CI is not connected (CI_AWS_ENABLED is not true): nothing to compare"
+    return 0
+  fi
+  if [ "$(gh_variable INFRA_TFVARS_SHA256)" = "$(tfvars_hash)" ]; then
+    info "the CI copy of terraform/infra/terraform.tfvars is up to date"
+  else
+    warn "the CI copy of terraform/infra/terraform.tfvars is OUTDATED: CI plans with the old values."
+    warn "Update it when you are ready: ./scripts/github-ci-secrets.sh"
+  fi
+}
+
+# ---------- The Gateway's load balancer ----------
+# gateway_scheme <gateway>: "internet-facing" or "internal", read from the annotation on the LoadBalancer Service
+# that Envoy Gateway made for this Gateway (the platform's EnvoyProxy sets it from gateway.scheme in the tfvars).
+# Asked from the cluster, not guessed from the DNS name: the cluster has the setting the NLB was made with.
+gateway_scheme() {
+  kubectl -n envoy-gateway-system get services -l "gateway.envoyproxy.io/owning-gateway-name=$1" \
+    -o jsonpath='{.items[0].metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme}'
+}
+```
+
+`terraform/app/external-secrets.tf` and `charts/cluster-secret-store/templates/clustersecretstore.yaml`: only "two secrets" became "three secrets" in a comment.
