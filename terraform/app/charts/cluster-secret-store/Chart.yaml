@@ -1,0 +1,5 @@
+apiVersion: v2
+name: cluster-secret-store
+description: The ClusterSecretStore of AWS Secrets Manager (Terraform installs it after the External Secrets CRDs)
+type: application
+version: 0.1.0

@@ -1,0 +1,38 @@
+# Copy to terraform.tfvars (git-ignored) and set your own values:
+#   cp terraform.tfvars.example terraform.tfvars
+# project_name, owner and region: the same as in terraform/infra/ and terraform/platform/
+project_name = "my-project"
+owner        = "my-name"
+region       = "eu-west-1"
+# terraform/infra/: terraform output -raw cluster_name (the same as in terraform/platform/)
+cluster_name = "my-project-eks"
+
+# ---------- The database (RDS MySQL) ----------
+db_instance_class       = "db.t4g.micro"
+db_engine_version       = "9.7" # major.minor: the same as mysql:9.7 in the app's CI
+db_allocated_storage_gb = 20
+
+# ---------- The queue (SQS) ----------
+# The same values go into the worker (phase E). With these: a message lives at most 120 s x 5 = 10 minutes
+# in the main queue before the DLQ, so the worker's QUEUE_STALE_MINUTES (30) must stay longer.
+queue_visibility_seconds = 120
+queue_max_receives       = 5
+
+# ---------- The AI model (Bedrock) ----------
+# The same value goes into the worker (BEDROCK_MODEL_ID, phase E). Nova Lite: no use-case form needed.
+bedrock_inference_profile_id = "eu.amazon.nova-lite-v1:0"
+
+# ---------- The secrets ----------
+# Raise one by one to generate new values (a rotation by hand); 1 for the first build
+db_password_version = 1
+app_secret_version  = 1
+
+# ---------- GitHub Actions (the frontend deploy role) ----------
+# The same two values as in terraform/infra/terraform.tfvars
+github_oidc_subject_prefix = "repo:my-org@123456/my-repo@987654321"
+github_environment         = "production"
+
+# ---------- External Secrets ----------
+# The newest version (it must serve the external-secrets.io/v1 API: chart 0.17 or newer):
+#   helm repo add external-secrets https://charts.external-secrets.io && helm search repo external-secrets/external-secrets
+external_secrets_chart_version = "3.0.0"

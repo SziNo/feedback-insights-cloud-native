@@ -4,11 +4,19 @@ The check questions of every phase, with their answers. Try to answer before ope
 wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 [project-notes.md](project-notes.md).
 
+**The focus of this project.** Two things set it apart from the helpdesk project: **GitOps** (Argo CD pulls from git;
+the helpdesk project pushed with GitHub Actions and CodeBuild) and **AI** (the worker calls a paid model through
+Bedrock). So most questions ask how something differs because of them: what GitOps changes against a pipeline that
+deploys, and what a model call means for rights, cost, failures and data. The project's other specific parts get the
+same treatment: the queue and its dead-letter queue, MySQL with TLS, and the two paths in (the frontend from S3, the API
+through the internal Gateway). Phase I ends with a "helpdesk vs Feedback Insights" block.
+
 ## Contents
 
 1. [Phase 0: the repository](#1-phase-0-the-repository)
 2. [Phase A: the app in apps/](#2-phase-a-the-app-in-apps)
 3. [Phase B: GitHub settings, the tfvars, the cost](#3-phase-b-github-settings-the-tfvars-the-cost)
+4. [Phase C: the app's AWS parts](#4-phase-c-the-apps-aws-parts)
 
 ## 1. Phase 0: the repository
 
@@ -148,5 +156,122 @@ one-off cost of the live test?
 The script counts only the platform. Missing: RDS (about 0.02 USD/h), Secrets Manager, SQS, CloudFront, S3 and ECR (cents),
 and Bedrock. Tagging all 4000 sample rows with Nova Lite costs about 0.42 USD once (the 500-row test cost 0.052 USD),
 more than the images through the NAT per build (0.19-0.43 USD).
+
+</details>
+
+## 4. Phase C: the app's AWS parts
+
+Notes: "Phase C: the app's AWS parts (`terraform/app`)"
+
+**4.1** The helpdesk project's `terraform/app` had a `deploy.tf` with a CodeBuild project, a `github_deploy` role and an
+EKS access entry. Why does this project need none of them?
+
+<details><summary>Answer</summary>
+
+The helpdesk project **pushed**: GitHub Actions started a CodeBuild build inside the VPC that ran `kubectl` against the
+cluster, because the cluster's API answers only one IP. Something outside the cluster needed rights on it. Here Argo CD
+runs **inside** the cluster and **pulls** the manifests from git. The CI only writes a commit; nobody outside holds any
+right on the cluster, so there is no deploy role to steal or misconfigure.
+
+</details>
+
+**4.2** The External Secrets operator and the `ClusterSecretStore` are in Terraform, the `ExternalSecret`s will be in
+git. Why the split, and what decides it?
+
+<details><summary>Answer</summary>
+
+The template's Argo CD AppProject allows no cluster-wide object from git except a Namespace. The operator brings CRDs,
+and a `ClusterSecretStore` is cluster-wide: both are the platform's side, so Terraform. An `ExternalSecret` is a
+namespaced object of the app: it belongs in git with the app's other manifests, where Argo CD keeps it in sync.
+
+</details>
+
+**4.3** Why does Terraform generate the database password, when the helpdesk project let RDS do it
+(`manage_master_user_password`)? What is given up?
+
+<details><summary>Answer</summary>
+
+RDS keeps its own password in a secret with a random name (`rds!db-<uuid>`), so the ExternalSecret would need its ARN,
+and the ARN holds the account id: it cannot go into a public git repository. Terraform's password goes into a secret
+with a fixed name (`feedback-insights/db`), which git can name. It stays out of the plan and the state (ephemeral,
+write-only). Given up: RDS's automatic rotation. A rotation is now `db_password_version` + 1 and an apply.
+
+</details>
+
+**4.4** What would go wrong without `replace_triggered_by = [aws_db_instance.this.id]` on the secret's version?
+
+<details><summary>Answer</summary>
+
+A write-only value is not in the state, so Terraform cannot see it drift. If the database were replaced, RDS would get
+the new apply's password, but the secret's version would not be written again (its version number did not change):
+the app would read the old password and fail to connect. With the trigger the version is rebuilt in the same apply, with
+the same ephemeral value.
+
+</details>
+
+**4.5** The worker's policy allows `bedrock:InvokeModel` twice: on the inference profile, and on
+`arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0` with a condition. Why both, and what does the condition
+prevent?
+
+<details><summary>Answer</summary>
+
+`eu.amazon.nova-lite-v1:0` is a cross-region profile: Bedrock forwards the call to the model in one of four EU regions,
+and checks the right on the profile **and** on the model in the region it picked. Without the second statement the call
+fails with `AccessDenied`. The condition `bedrock:InferenceProfileArn` = our profile allows the model only through the
+profile: a direct call (with no routing, in any region) is denied.
+
+</details>
+
+**4.6** How does the worker authenticate to Bedrock, and why does the api get no AWS rights at all?
+
+<details><summary>Answer</summary>
+
+Pod Identity: the worker's ServiceAccount is associated with an IAM role, and boto3 gets temporary keys from the Pod
+Identity agent. There is no API key to store, leak or rotate. The api never calls SQS or Bedrock: the dispatcher that
+sends the messages runs in the worker. A role it does not need would only widen what a hole in the api could reach.
+
+</details>
+
+**4.7** The main queue keeps a message for 1 day, the dead-letter queue for 14. Why not the same on both?
+
+<details><summary>Answer</summary>
+
+In a standard queue a message keeps its **original** enqueue time when SQS moves it to the DLQ. With the same retention,
+a message that failed late would expire in the DLQ almost at once, and the drain would never mark its item `failed`. So
+the DLQ gets the maximum. The main queue can be short: an item stuck for 30 minutes (`QUEUE_STALE_MINUTES`) gets a new
+message anyway.
+
+</details>
+
+**4.8** Why does the AI tagging go through a queue at all, instead of running when the import request comes in?
+
+<details><summary>Answer</summary>
+
+A model call is slow, can be throttled and costs money. In the request it would hold the web request (and CloudFront's
+30-second origin timeout) for every row of an import. Through SQS the import returns at once; the worker tags at its own
+pace, retries a failing call (the message comes back after the visibility timeout) and gives up after 5 receives into
+the DLQ. One bad row cannot block the others, and a model outage does not take the web app down.
+
+</details>
+
+**4.9** Two values in `outputs.tf` contain the account id: the queue URL and (later) the image address. Why is this a
+GitOps problem, when it was none in the helpdesk project?
+
+<details><summary>Answer</summary>
+
+With GitOps the cluster's desired state is **all in git**: the worker's environment and the Deployment's `image:` are in
+manifests that Argo CD reads from a public repository. The helpdesk project's deploy ran in CodeBuild, which knew the
+account and filled the values in at deploy time; git never saw them. Phase D decides how to keep them out of git.
+
+</details>
+
+**4.10** Why our own response headers policy instead of AWS's `Managed-SecurityHeadersPolicy`?
+
+<details><summary>Answer</summary>
+
+The managed policy has HSTS, `nosniff`, a frame option and a referrer policy, but **no Content-Security-Policy**. The CSP
+is the main defence against injected script: it tells the browser to load script, styles and `fetch()` targets only
+from our own origin. The app was built for it (no inline script, nothing from another origin), so a strict `'self'`
+policy fits.
 
 </details>
