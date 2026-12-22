@@ -30,6 +30,9 @@ terraform.rc
 .env.*
 !.env.example
 *.pem
+# Except the RDS certificate authorities: AWS's PUBLIC certificates (no private key), which the app's pods need to
+# verify the database (k8s/apps/<app>/rds-ca/, a ConfigMap). Argo CD reads them from git, so they must be in it.
+!k8s/apps/*/rds-ca/*.pem
 *.key
 kubeconfig
 *.kubeconfig

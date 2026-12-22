@@ -3981,3 +3981,40 @@ spec:
 ````
 
 `k8s/apps/README.md`: the image rule now says GHCR for this project.
+
+### A fix after the merge: the CA bundle was not in git, and the CI did not notice
+
+After the merge, the commit's file list had no `rds-ca/eu-west-1-bundle.pem`. Two mistakes, one hiding the other:
+
+- **`.gitignore` ignores every `*.pem`** (the template's rule for private keys), so `git add -A` skipped the
+  bundle. Locally `kubectl kustomize` worked, because the file was on the disk. Fix: an exception for
+  `k8s/apps/*/rds-ca/*.pem` only. The bundle holds AWS's public certificates, no private key; every other `.pem`
+  stays ignored (`git check-ignore -v` shows which rule decides).
+- **The CI went green without the file.** In `kubectl kustomize "$dir" | kubeconform ...` the kustomize failed, but a
+  step without `shell: bash` runs as `bash -e {0}`, without `pipefail`: only the last command of a pipe counts, and
+  kubeconform with an empty input finds nothing wrong. Fix: `defaults.run.shell: bash` on the `helm-charts` job, which
+  GitHub runs as `bash --noprofile --norc -eo pipefail {0}`.
+
+The template has the same pipe without `pipefail` (the `k8s/examples` step): to the template's list. It is the CI's
+version of the `| tail` lesson of the app's Claude Code experiment: a pipe hides the exit code of its first command.
+
+`.gitignore` (the changed lines)
+
+```text
+*.pem
+# Except the RDS certificate authorities: AWS's PUBLIC certificates (no private key), which the app's pods need to
+# verify the database (k8s/apps/<app>/rds-ca/, a ConfigMap). Argo CD reads them from git, so they must be in it.
+!k8s/apps/*/rds-ca/*.pem
+*.key
+```
+
+`.github/workflows/terraform-pr.yml` (the `helm-charts` job)
+
+```yaml
+    # `shell: bash` runs every step with -o pipefail: in `kubectl kustomize ... | kubeconform` a failing kustomize
+    # then fails the step. The default shell (bash -e, no pipefail) let it pass with an empty input: a missing file
+    # in k8s/apps went green (phase E, the RDS CA bundle that .gitignore had kept out of git).
+    defaults:
+      run:
+        shell: bash
+```

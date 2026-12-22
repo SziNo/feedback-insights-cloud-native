@@ -63,6 +63,12 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    # `shell: bash` runs every step with -o pipefail: in `kubectl kustomize ... | kubeconform` a failing kustomize
+    # then fails the step. The default shell (bash -e, no pipefail) let it pass with an empty input: a missing file
+    # in k8s/apps went green (phase E, the RDS CA bundle that .gitignore had kept out of git).
+    defaults:
+      run:
+        shell: bash
     env:
       # kubeconform: a single binary at a pinned version, checked against its SHA-256 (not tracked by Dependabot:
       # update both values together, by hand).
