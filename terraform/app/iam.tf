@@ -1,7 +1,7 @@
 # ==========================================================================================
 # Who may do what for the app, apart from the worker (worker-iam.tf):
 #   - GitHub Actions, frontend: upload the built files to the bucket and refresh CloudFront's cache.
-#   - External Secrets (Pod Identity): read the app's two secrets, nothing else.
+#   - External Secrets (Pod Identity): read the app's three secrets, nothing else.
 # No backend deploy role here, unlike the helpdesk project (CodeBuild + kubectl): with GitOps, Argo CD
 # inside the cluster pulls the manifests from git, so nobody outside needs rights on the cluster.
 # ==========================================================================================
@@ -86,13 +86,14 @@ locals {
 }
 
 data "aws_iam_policy_document" "external_secrets" {
-  # Read the app's two secrets (secrets.tf). Nothing else: not another project's, not the platform's.
+  # Read the app's three secrets (secrets.tf). Nothing else: not another project's, not the platform's.
   statement {
     sid     = "ReadTheAppSecrets"
     actions = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"] # read only
     resources = [
-      aws_secretsmanager_secret.db.arn,  # feedback-insights/db
-      aws_secretsmanager_secret.app.arn, # feedback-insights/app
+      aws_secretsmanager_secret.db.arn,     # feedback-insights/db
+      aws_secretsmanager_secret.app.arn,    # feedback-insights/app
+      aws_secretsmanager_secret.config.arn, # feedback-insights/config
     ]
   }
 }

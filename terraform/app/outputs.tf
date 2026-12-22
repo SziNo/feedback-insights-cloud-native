@@ -24,6 +24,11 @@ output "db_secret_name" {
   value       = aws_secretsmanager_secret.db.name
 }
 
+output "config_secret_name" {
+  description = "The app's settings from Terraform (AWS_REGION, SQS_*, BEDROCK_MODEL_ID)."
+  value       = aws_secretsmanager_secret.config.name
+}
+
 output "app_secret_name" {
   description = "The app's secret: aws secretsmanager get-secret-value --secret-id <this> shows the first admin's password."
   value       = aws_secretsmanager_secret.app.name
@@ -57,6 +62,6 @@ output "worker_role_arn" {
 }
 
 output "external_secrets_role_arn" {
-  description = "External Secrets' Pod Identity role (reads the two secrets)."
+  description = "External Secrets' Pod Identity role (reads the three secrets)."
   value       = module.external_secrets_role.role_arn
 }

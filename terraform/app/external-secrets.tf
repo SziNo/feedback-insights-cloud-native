@@ -1,5 +1,5 @@
 # ==========================================================================================
-# External Secrets: copies the app's two secrets from AWS Secrets Manager into Kubernetes Secrets.
+# External Secrets: copies the app's three secrets from AWS Secrets Manager into Kubernetes Secrets.
 #
 #   Secrets Manager ──(Pod Identity role, iam.tf)──► External Secrets ──► Secret in feedback-insights
 #

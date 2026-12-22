@@ -17,6 +17,7 @@ through the internal Gateway). Phase I ends with a "helpdesk vs Feedback Insight
 2. [Phase A: the app in apps/](#2-phase-a-the-app-in-apps)
 3. [Phase B: GitHub settings, the tfvars, the cost](#3-phase-b-github-settings-the-tfvars-the-cost)
 4. [Phase C: the app's AWS parts](#4-phase-c-the-apps-aws-parts)
+5. [Phase D: the account id, the scripts](#5-phase-d-the-account-id-the-scripts)
 
 ## 1. Phase 0: the repository
 
@@ -273,5 +274,63 @@ The managed policy has HSTS, `nosniff`, a frame option and a referrer policy, bu
 is the main defence against injected script: it tells the browser to load script, styles and `fetch()` targets only
 from our own origin. The app was built for it (no inline script, nothing from another origin), so a strict `'self'`
 policy fits.
+
+</details>
+
+## 5. Phase D: the account id, the scripts
+
+Notes: "Phase D: keeping the account id out of git, the scripts"
+
+**5.1** `feedback-insights/config` holds nothing secret (queue URLs, numbers, a model id). Why is it in Secrets Manager?
+
+<details><summary>Answer</summary>
+
+The queue URLs contain the account id, and with GitOps the pods' configuration is in git, a public repository. External
+Secrets is the one path this project has from Terraform's values into the pods without git. A bonus: the values that
+must match the AWS side (`SQS_MAX_RECEIVES` = the redrive policy's count, the model the worker's role allows) now come
+from the same tfvars values as the resources, so they cannot drift.
+
+</details>
+
+**5.2** Why is the image built to GHCR, when the template has an ECR repository and an `ecr-push` role ready?
+
+<details><summary>Answer</summary>
+
+The Deployment's `image:` is in git, and an ECR address starts with the account id. A GHCR address
+(`ghcr.io/szino/...`) does not. The workflow pushes with its own `GITHUB_TOKEN`, so the image needs no AWS role, and a
+public image needs no pull secret in the cluster. The ECR alternatives either change the template's gitops module or
+write the account id back into git.
+
+</details>
+
+**5.3** In the helpdesk project the app root was destroyed first (step 1b). Here it is step 2b, after Argo CD's
+Applications are deleted. Why the difference?
+
+<details><summary>Answer</summary>
+
+There Terraform owned the app's namespace. Here Argo CD does: while its Applications exist, `selfHeal` would recreate
+whatever is deleted under it, so they go first (step 2). The app root must still go before step 4, which deletes the
+Gateway and with it the NLB: the app root's destroy reads the NLB (the VPC origin) and could not even plan without it.
+
+</details>
+
+**5.4** `apply-all.sh` now stops if `enable_gitops` is not `true`. Why is that a hard error here and not in the
+helpdesk project?
+
+<details><summary>Answer</summary>
+
+The helpdesk project deployed its backend with a pipeline (GitHub Actions and CodeBuild); GitOps was optional. This
+project has no push deploy at all: the Deployments, the ExternalSecrets and the Jobs come only from Argo CD. Without it
+the AWS side would be built and nothing would ever run on it.
+
+</details>
+
+**5.5** Why does `github-ci-secrets.sh` copy only the frontend's values to GitHub, not a backend deploy role?
+
+<details><summary>Answer</summary>
+
+GitHub Actions deploys only the frontend (the build to S3, then a CloudFront invalidation). The backend is deployed by
+Argo CD from inside the cluster; the CI's part there is to build the image and change git. There is no backend deploy
+role to copy, and none to leak.
 
 </details>
