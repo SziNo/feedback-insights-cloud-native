@@ -8,6 +8,7 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 
 1. [Phase 0: the repository](#1-phase-0-the-repository)
 2. [Phase A: the app in apps/](#2-phase-a-the-app-in-apps)
+3. [Phase B: GitHub settings, the tfvars, the cost](#3-phase-b-github-settings-the-tfvars-the-cost)
 
 ## 1. Phase 0: the repository
 
@@ -91,5 +92,61 @@ The script reached outside `apps/`: `$(dirname "$0")/../../../compose` is the ap
 `compose/`, which was not copied. The `diff` compared only the files under `apps/`, so it proved the copy was complete,
 not that nothing in `apps/` depends on a file outside it. A search for `../../..` in the scripts finds such paths. The
 config now sits next to the script.
+
+</details>
+
+## 3. Phase B: GitHub settings, the tfvars, the cost
+
+Notes: "Phase B: GitHub settings, the tfvars, the cost"
+
+**3.1** Why were the tfvars written before `github-setup.sh` was run, when the script needs no AWS access?
+
+<details><summary>Answer</summary>
+
+The script reads `region` and `project_name` from `terraform/infra/terraform.tfvars` for the repository variables
+`AWS_REGION` and `PROJECT_NAME`. Without the file it skips that step with a warning, and it would have to run twice.
+
+</details>
+
+**3.2** Why only one ECR repository, `api`, when the app has a backend and a frontend?
+
+<details><summary>Answer</summary>
+
+One image runs every backend part: the api, the worker and the Jobs (`migrate`, `digest`, `cleanup`), each with a
+different command. The frontend is not a container at all: it is built into static files and served from S3 through
+CloudFront.
+
+</details>
+
+**3.3** `aws iam list-open-id-connect-providers` returned 1. What does `create_github_oidc_provider = false` do then,
+and what would `true` do?
+
+<details><summary>Answer</summary>
+
+`false` looks the existing provider up and the CI roles trust it. `true` would try to create a second one for the same
+URL, which IAM refuses: there can be only one provider per URL in an account. First it was checked that the existing
+one is GitHub's (its ARN ends with `token.actions.githubusercontent.com`), not someone else's.
+
+</details>
+
+**3.4** The `sub` prefix is `repo:SziNo@91330415/feedback-insights-cloud-native@1505709545`. What do the numbers
+protect against?
+
+<details><summary>Answer</summary>
+
+They are the owner's and the repository's ids, which never change. If the repository were deleted and a new one made
+with the same name, it would get a new id, so its tokens would not match the CI roles' trust policy. With names only,
+the new repository would inherit the right to assume the roles.
+
+</details>
+
+**3.5** The estimate says 0.388 USD/h, about 9.3 USD a day. What is missing from it, and which part is the biggest
+one-off cost of the live test?
+
+<details><summary>Answer</summary>
+
+The script counts only the platform. Missing: RDS (about 0.02 USD/h), Secrets Manager, SQS, CloudFront, S3 and ECR (cents),
+and Bedrock. Tagging all 4000 sample rows with Nova Lite costs about 0.42 USD once (the 500-row test cost 0.052 USD),
+more than the images through the NAT per build (0.19-0.43 USD).
 
 </details>

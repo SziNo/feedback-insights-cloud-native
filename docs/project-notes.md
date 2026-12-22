@@ -185,3 +185,127 @@ node-address {
 
 The first CI run: 5 green, `terraform-plan` skipped (no AWS yet), `app-image` red because of the path above; green after
 the fix.
+
+---
+
+## Phase B: GitHub settings, the tfvars, the cost
+
+### What was done
+
+- **The four tfvars** (`bootstrap`, `account`, `infra`, `platform`) were copied from the helpdesk project and changed
+  with `sed`. They are local files only: `.gitignore` keeps every `*.tfvars` out of git (`git check-ignore` confirmed
+  it). What they hold is below with example values.
+- **`scripts/github-setup.sh`** was run once: secret scanning with push protection, Dependabot alerts, a read-only
+  `GITHUB_TOKEN`, approval for fork pull requests, the `protect-main` ruleset with the **7 required checks**, the
+  `production` environment (Szino as the required reviewer, no admin bypass, only `main` may deploy) and the
+  repository variables `AWS_REGION` and `PROJECT_NAME`.
+- **The cost** was estimated before anything was built (`scripts/cost-estimate.sh`).
+
+### Decisions
+
+| Setting                       | Chosen                                     | Rejected, and why                                                                                                                       |
+| ----------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `project_name`                | `feedback-insights` (17 of the allowed 20) | a short code like `fi` (the prefix of every resource name: unreadable in the console and on the bill)                                   |
+| `az_count`, NAT               | 2 zones, 1 shared NAT gateway              | 3 zones with a NAT each (production; about 0.1 USD/h more for a test that runs a few hours)                                             |
+| `ecr_repositories`            | `["api"]` only                             | `backend` + `frontend` as in the template: one image runs the api, the worker and every Job; the frontend is static files on S3         |
+| `ecr_force_delete`            | `true`                                     | `false` (production: images are never lost by accident; here the teardown must leave nothing behind)                                    |
+| Gateway `scheme`              | `internal`                                 | `internet-facing` (a public NLB; CloudFront reaches the internal one through a VPC origin, as in the helpdesk project)                  |
+| `enable_observability`        | `true`                                     | off (phase G builds the dashboard and the dead-letter alert on it)                                                                      |
+| `enable_gitops`               | **`true`**                                 | off, as in the helpdesk project (the new part of this project: Argo CD deploys the app from git)                                        |
+| `create_github_oidc_provider` | `false`                                    | `true` (only one GitHub OIDC provider per account, and one already exists: it is looked up, not created)                                |
+| `enable_cost_ai_summary`      | `false`                                    | `true` (the Haiku model needs the Anthropic use case form, not filled on this student account; whether it ever worked is checked later) |
+
+**The GitHub OIDC provider already exists.** `aws iam list-open-id-connect-providers` found one, and its ARN ends with
+`token.actions.githubusercontent.com`. It is most likely left over from an earlier helpdesk apply that the teardown did
+not delete. It costs nothing (IAM is free), but "nothing stays up" should hold for it too: to be checked in the
+template's `teardown.sh` (on purpose or a gap?).
+
+**The `sub` claim is immutable.** GitHub writes `repo:<owner>@<owner_id>/<repo>@<repo_id>` into the OIDC token of
+this repository (both commands below gave the same). The ids do not change when the repository is renamed, so a new
+repository with the same name cannot take over the CI roles.
+
+### The cost
+
+`./scripts/cost-estimate.sh --app-nodes 1` (the platform from the tfvars, plus one spot node for the app):
+
+| Part                                               | USD/h     |
+| -------------------------------------------------- | --------- |
+| EKS control plane                                  | 0.100     |
+| system nodes: 2 × t3.medium + disks                | 0.097     |
+| Gateway: internal NLB (no public IPv4)             | 0.025     |
+| NAT gateway: 1 (+ its public IPv4)                 | 0.053     |
+| Karpenter: 2 spot nodes for observability + GitOps | 0.074     |
+| observability volumes: 20 GB gp3                   | 0.002     |
+| the app: 1 spot node                               | 0.037     |
+| **the platform, while it runs**                    | **0.388** |
+| once per build: images through the NAT (4-9 GB)    | 0.19-0.43 |
+
+The script does not count the app's own AWS services (phase C). An estimate from the list prices, to be checked on
+the bill in phase H:
+
+| Part                                       | Cost                                                                     |
+| ------------------------------------------ | ------------------------------------------------------------------------ |
+| RDS MySQL `db.t4g.micro`, one zone, 20 GB  | about 0.02 USD/h                                                         |
+| SQS, CloudFront, S3, ECR                   | about 0 at this traffic (free tiers, cents)                              |
+| Secrets Manager                            | 0.40 USD per secret per month, by the hour: under 0.001 USD/h            |
+| Bedrock (Nova Lite), tagging the 4000 rows | about 0.42 USD once (the 500-row test cost 0.052 USD in the app project) |
+
+**All together: about 0.41 USD/h**, 9.8 USD if it were left running for a day. A live-test day of about six hours
+with one build and all rows tagged: **about 3 USD**. Left running is what costs; the teardown at the end of every
+session is the rule, as in the helpdesk project.
+
+### How to check it
+
+```bash
+git check-ignore -v terraform/infra/terraform.tfvars          # the tfvars are ignored
+gh api repos/SziNo/feedback-insights-cloud-native/actions/oidc/customization/sub --jq '.sub_claim_prefix'
+gh api repos/SziNo/feedback-insights-cloud-native/rulesets --jq '.[].id' \
+  | xargs -I{} gh api repos/SziNo/feedback-insights-cloud-native/rulesets/{} \
+      --jq '.rules[] | select(.type=="required_status_checks") | .parameters.required_status_checks[].context'
+gh variable list                                               # AWS_REGION, PROJECT_NAME
+aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderList[].Arn' --output text \
+  | grep -o 'token.actions.githubusercontent.com'              # the host only, not the account id
+```
+
+### The code, with its comments
+
+No code changed in this phase. The tfvars are not in git; the lines that differ from the helpdesk project, with
+example values in place of the real ones:
+
+`terraform/infra/terraform.tfvars`
+
+```hcl
+project_name = "feedback-insights"                  # the prefix of every resource name (3-20 characters)
+az_count           = 2                              # two zones: enough for a test, the RDS subnet group needs two
+single_nat_gateway = true                           # one shared NAT gateway (cheaper, for dev)
+public_access_cidrs = ["203.0.113.10/32"]           # only this IP reaches the EKS API (yours: curl -s https://checkip.amazonaws.com)
+ecr_repositories = ["api"]                          # one image for the api, the worker and the Jobs
+ecr_force_delete = true                             # the teardown deletes the repository with its images
+github_oidc_subject_prefix  = "repo:my-org@123456/my-repo@987654321" # this repository's immutable sub claim
+create_github_oidc_provider = false                 # one already exists in the account: looked up
+state_bucket_name = "feedback-insights-tfstate-123456789012-eu-west-1"
+```
+
+`terraform/platform/terraform.tfvars`
+
+```hcl
+cluster_name  = "feedback-insights-eks"
+gateway = {
+  # name: as in the helpdesk project
+  scheme = "internal" # the NLB gets no public address: CloudFront reaches it through a VPC origin
+}
+enable_observability = true # Prometheus, Grafana, Loki: phase G builds on them
+enable_gitops        = true # Argo CD
+gitops = {
+  argo_cd_chart_version = "10.20.12"
+  repo_url              = "https://github.com/SziNo/feedback-insights-cloud-native.git" # this repository, public
+  revision              = "main"     # the branch Argo CD follows
+  path                  = "k8s/apps" # one Application manifest per app in here
+}
+```
+
+`terraform/account/terraform.tfvars`
+
+```hcl
+enable_cost_ai_summary = false # the cost guardian's AI summary: off (see the decisions above)
+```
