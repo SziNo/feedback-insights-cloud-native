@@ -43,10 +43,11 @@ jobs:
       - name: terraform fmt
         run: terraform fmt -check -recursive -diff terraform
 
-      # -backend=false: no state access needed for validate, so no AWS credentials either
+      # -backend=false: no state access needed for validate, so no AWS credentials either.
+      # app: the project's own root (RDS, SQS, CloudFront, the worker's role), validated like the template's.
       - name: terraform validate (every root)
         run: |
-          for root in bootstrap infra platform account; do
+          for root in bootstrap infra platform account app; do
             echo "::group::terraform/$root"
             terraform -chdir="terraform/$root" init -backend=false -input=false
             terraform -chdir="terraform/$root" validate

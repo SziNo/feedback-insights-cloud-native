@@ -1,0 +1,5 @@
+# Every value comes from Terraform (terraform/app/external-secrets.tf). Empty here on purpose: the template uses
+# `required`, so a missing value fails the install with a clear message instead of a store nobody can use.
+region: ""
+# The namespaces whose ExternalSecrets may use the store (the app's only)
+namespaces: []
