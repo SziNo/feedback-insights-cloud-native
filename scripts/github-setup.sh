@@ -49,6 +49,13 @@ if ! gh api -X PUT "repos/$REPO/actions/permissions/fork-pr-contributor-approval
   warn "Approval for running fork pull request workflows -> Require approval for all external contributors"
 fi
 
+log "Merging: squash only, auto-merge allowed, the branch deleted after the merge"
+# Auto-merge: the deploy bot's pull request (deploy-api.yml) merges itself once the required checks are green.
+# The ruleset still decides WHEN: auto-merge only waits for it, it cannot skip a check.
+gh api -X PATCH "repos/$REPO" --silent \
+  -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false \
+  -F allow_auto_merge=true -F delete_branch_on_merge=true
+
 # ---------- 3. Ruleset on the default branch ----------
 log "Ruleset '$RULESET_NAME': no deletion, no force push, pull request + required checks, branch up to date"
 checks_json=$(printf '%s\n' "${REQUIRED_CHECKS[@]}" \
@@ -129,6 +136,8 @@ echo "Security:"
 gh api "repos/$REPO" --jq '.security_and_analysis | {secret_scanning: .secret_scanning.status, push_protection: .secret_scanning_push_protection.status}'
 echo "Actions token:"
 gh api "repos/$REPO/actions/permissions/workflow"
+echo "Merging:"
+gh api "repos/$REPO" --jq '{allow_squash_merge, allow_merge_commit, allow_rebase_merge, allow_auto_merge, delete_branch_on_merge}'
 echo "Ruleset rules:"
 gh api "repos/$REPO/rulesets" | jq -r --arg name "$RULESET_NAME" '.[] | select(.name == $name) | .id' \
   | xargs -I{} gh api "repos/$REPO/rulesets/{}" --jq '[.rules[].type]'

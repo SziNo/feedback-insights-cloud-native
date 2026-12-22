@@ -19,6 +19,7 @@ through the internal Gateway). Phase I ends with a "helpdesk vs Feedback Insight
 4. [Phase C: the app's AWS parts](#4-phase-c-the-apps-aws-parts)
 5. [Phase D: the account id, the scripts](#5-phase-d-the-account-id-the-scripts)
 6. [Phase E: the app's manifests](#6-phase-e-the-apps-manifests)
+7. [Phase F: the deploy](#7-phase-f-the-deploy)
 
 ## 1. Phase 0: the repository
 
@@ -456,5 +457,84 @@ Two things together. `.gitignore` ignores `*.pem`, so `git add -A` skipped the f
 the local check passed). In the CI, `kubectl kustomize ... | kubeconform` ran in GitHub's default shell, `bash -e`
 without `pipefail`: the failing kustomize did not count, only kubeconform did, and it found nothing wrong in an empty
 input. With `shell: bash` GitHub adds `-o pipefail`, and the step fails as it should.
+
+</details>
+
+## 7. Phase F: the deploy
+
+Notes: "Phase F: the deploy"
+
+**7.1** In the helpdesk project, what did the deploy pipeline need to reach the cluster, and what does this one need?
+
+<details><summary>Answer</summary>
+
+The helpdesk pipeline needed a way into the cluster: a CodeBuild project inside the VPC, a role with an EKS access
+entry and a Kubernetes Role to run `kubectl`. This one needs no right on the cluster at all: it pushes an image to a
+registry and gets a commit into git. Argo CD, inside the cluster, pulls the change. A stolen CI credential here can
+open a pull request, not change the cluster.
+
+</details>
+
+**7.2** Why can't the workflow open the tag's pull request with its own `GITHUB_TOKEN`?
+
+<details><summary>Answer</summary>
+
+Events made with `GITHUB_TOKEN` start no new workflow run (GitHub's guard against endless loops). The pull request
+would exist, but `app-ci` and `terraform-pr` would never run on it, so the 7 required checks would never report, and
+the ruleset would keep it open for ever. A GitHub App's token is a different identity: its pull request starts the
+checks like anyone's.
+
+</details>
+
+**7.3** Why does the bot go through a pull request and the same checks, instead of a ruleset bypass that lets it push
+to `main`?
+
+<details><summary>Answer</summary>
+
+A token that can push to `main` without checks could deploy anything: it would be the most valuable credential of
+the repository. Through a pull request the bot can only propose; the ruleset and the checks decide, exactly as for a
+person. Auto-merge only waits for the checks, it cannot skip one.
+
+</details>
+
+**7.4** How do you roll back a bad backend deploy here, and how did it work in the helpdesk project?
+
+<details><summary>Answer</summary>
+
+Here: revert the bot's commit (`git revert`, a pull request, a merge). The kustomizations point at the previous tag
+again, and Argo CD deploys it; git shows who rolled back and when. In the helpdesk project: run the pipeline again with
+the old image, or `kubectl rollout undo` by hand, which the next deploy would silently overwrite.
+
+</details>
+
+**7.5** Why does the bump close older open deploy pull requests?
+
+<details><summary>Answer</summary>
+
+Two merges close together give two deploy pull requests that change the same `newTag` line. Once the newer is merged,
+the older conflicts (and the ruleset wants every branch up to date). Its image is older anyway: only the newest SHA
+should be deployed.
+
+</details>
+
+**7.6** The frontend's `assets/` files get a one-year cache, `index.html` none. Why does that work after a deploy?
+
+<details><summary>Answer</summary>
+
+Vite puts a hash of the content into every asset's name (`index-3f9a1c.js`): a new build means new names, so an old
+cached file is never asked for again. `index.html` keeps its name and points at the new assets: it must always be
+fetched fresh (`no-cache`), and CloudFront's copy is dropped with an invalidation. The assets are uploaded first, so a
+new `index.html` never points at a file that is not there yet.
+
+</details>
+
+**7.7** The frontend deploy needs Szino's approval (the `production` environment), the backend's does not. Why the
+difference?
+
+<details><summary>Answer</summary>
+
+The backend's change was already reviewed in its own pull request, and the bot's pull request only carries the tag,
+checked by the ruleset. The frontend job holds an AWS role that can overwrite what every visitor's browser loads, and
+it runs with that role directly: the environment's approval is the human check before the role is used.
 
 </details>

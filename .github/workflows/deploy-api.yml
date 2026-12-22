@@ -1,0 +1,153 @@
+# The backend's deploy, the GitOps way: this workflow never touches the cluster.
+#
+#   a merge into main that changes apps/api
+#     -> image: build it, push it to GHCR as ghcr.io/<owner>/<repo>/api:<commit SHA>
+#     -> bump:  the deploy bot (a GitHub App) opens a pull request that writes the SHA into the two kustomizations
+#               (k8s/apps/feedback-insights, k8s/jobs/create-admin) and turns on auto-merge
+#     -> the 7 required checks run on it, the ruleset merges it, Argo CD sees the new tag in git and syncs:
+#        the migration (a Sync hook), then the api and the worker roll over to the new image.
+#
+# Why a GitHub App and not the workflow's own GITHUB_TOKEN: main takes only pull requests with green checks, and a
+# pull request opened with GITHUB_TOKEN starts no workflow (GitHub's guard against loops), so the checks would never
+# run and it would wait for ever. The App's token is a different identity: its pull request runs the checks.
+# The bot's pull request changes only k8s/, so it starts no new image build: no loop.
+name: deploy-api
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/api/**
+      - .github/workflows/deploy-api.yml # a change of this workflow is tried at once
+  workflow_dispatch: # by hand: the first deploy of a fresh lab (gh workflow run deploy-api.yml)
+
+# No permissions by default; each job asks only for what it needs.
+permissions: {}
+
+# One deploy at a time, the newest wins: an older run still in progress is cancelled. Its image may be pushed, but
+# only the newest SHA gets a pull request (and the bump job closes older open ones).
+concurrency:
+  group: deploy-api
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push to GHCR with GITHUB_TOKEN: no AWS role, no other secret
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tag = the commit SHA: a fixed tag, never latest, so git always says which image runs.
+      # If the tag already exists (a re-run of the same commit), nothing is built.
+      - name: Build and push
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # GHCR names must be lowercase (SziNo -> szino)
+          image="ghcr.io/${REPOSITORY,,}/api:$SHA"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+
+          if docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "Image $image already exists: nothing to build"
+            exit 0
+          fi
+
+          # The source label links the package to this repository (its page shows the repository, and the
+          # repository's Actions may push to it). --pull: always the newest base image.
+          docker build --pull \
+            --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --tag "$image" apps/api
+          docker push "$image"
+          echo "### Pushed \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
+  bump:
+    name: bump
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {} # everything below is done with the deploy bot's own token, not GITHUB_TOKEN
+    steps:
+      # A token of the deploy bot: valid for an hour, for THIS repository only, and narrowed to the two rights the
+      # bump needs (the App itself has no more either). It is revoked at the end of the job.
+      - name: Deploy bot token
+        id: bot
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.DEPLOY_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.DEPLOY_BOT_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write # a branch and a commit
+          permission-pull-requests: write # the pull request and its auto-merge
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main # the newest main, not the commit that started the run: the bump goes on top of it
+          token: ${{ steps.bot.outputs.token }}
+          persist-credentials: false # the token is given to git push below, not left in .git/config
+
+      - name: Write the new tag
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          # yq (on the runner) edits the YAML in place and keeps the comments
+          for file in k8s/apps/feedback-insights/kustomization.yaml k8s/jobs/create-admin/kustomization.yaml; do
+            yq -i '(.images[] | select(.name == "api")).newTag = strenv(SHA)' "$file"
+            grep -n "newTag:" "$file"
+          done
+          if git diff --quiet; then
+            echo "The tag is already $SHA: nothing to deploy"
+            echo "unchanged=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Open the pull request, auto-merge
+        if: env.unchanged != 'true'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          BOT_SLUG: ${{ steps.bot.outputs.app-slug }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          short=${SHA:0:7}
+          branch="deploy/api-$short"
+
+          # Older deploy pull requests still open (a previous run not merged yet): closed, this one replaces them.
+          # Otherwise they would conflict on the same line once this one is merged.
+          gh pr list --repo "$REPOSITORY" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("deploy/api-")) | .number' \
+            | while read -r number; do
+                gh pr close "$number" --repo "$REPOSITORY" --delete-branch --comment "Replaced by the deploy of $short."
+              done
+
+          # The commit's author: the bot's own account (<id>+<slug>[bot]), so git log shows who changed the tag
+          bot_id=$(gh api "users/${BOT_SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${BOT_SLUG}[bot]"
+          git config user.email "${bot_id}+${BOT_SLUG}[bot]@users.noreply.github.com"
+
+          git switch -c "$branch"
+          git commit -am "deploy: api $short"
+          # The token only for this push, through a header (as actions/checkout does), never in .git/config
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "$branch"
+
+          url=$(gh pr create --repo "$REPOSITORY" --base main --head "$branch" \
+            --title "deploy: api $short" \
+            --body "Image \`$IMAGE\` (built from $SHA). Merged by auto-merge once the required checks are green; Argo CD then deploys it.")
+          gh pr merge "$url" --auto --squash --delete-branch
+          echo "### Deploy pull request: $url" >> "$GITHUB_STEP_SUMMARY"
