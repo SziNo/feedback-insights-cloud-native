@@ -446,3 +446,15 @@ pull something, but git would no longer say WHICH image runs: a new push would c
 Argo CD could not tell the difference. A fixed tag (the commit SHA) makes every new image a commit Argo CD sees.
 
 </details>
+
+**6.11** The RDS CA bundle was not in the commit, yet the `helm-charts` check, which runs `kubectl kustomize` on the
+folder, was green. How?
+
+<details><summary>Answer</summary>
+
+Two things together. `.gitignore` ignores `*.pem`, so `git add -A` skipped the file (it was only on the disk, where
+the local check passed). In the CI, `kubectl kustomize ... | kubeconform` ran in GitHub's default shell, `bash -e`
+without `pipefail`: the failing kustomize did not count, only kubeconform did, and it found nothing wrong in an empty
+input. With `shell: bash` GitHub adds `-o pipefail`, and the step fails as it should.
+
+</details>
