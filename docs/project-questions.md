@@ -659,3 +659,70 @@ worker roll over to the new image. The api's PDB and `maxUnavailable: 0` keep it
 flight come back after the visibility timeout and are tagged by the new worker.
 
 </details>
+
+**9.5** The load test ran 24 001 requests while the HPA added four api pods, with 0 failed. What kept new pods from
+getting requests too early?
+
+<details><summary>Answer</summary>
+
+The readiness probe (`/readyz`, the database answers): a pod gets traffic from Envoy only once it is ready. Starting,
+it is in the Deployment but not in the Service's endpoints. The rolling rules (`maxUnavailable: 0`) and the PDB do the
+same in the other direction: an old pod goes only when a new one is ready.
+
+</details>
+
+**9.6** At 6 pods the HPA still showed 110 % of its target. What does that tell you, and what would you change for
+real traffic?
+
+<details><summary>Answer</summary>
+
+The ceiling (`maxReplicas: 6`) was reached and the api is CPU-bound for these pages: more load only raises the latency.
+Raise `maxReplicas` (Karpenter then starts nodes), make the work cheaper (smaller pages, a cache), or both. A lab's
+ceiling is on purpose: it caps the cost.
+
+</details>
+
+**9.7** `maxSkew: 1` on `kubernetes.io/hostname` with `DoNotSchedule`: does it mean "never two api pods on one node"?
+
+<details><summary>Answer</summary>
+
+No: two nodes may differ by at most one pod. 2 pods land on 2 nodes, 6 pods 3 + 3 on two nodes. It spreads, it does
+not isolate. A spot interruption then takes about half of the pods, never all.
+
+**The trap:** the manifest's own comment said "never two pods on one node" until the live test showed 3 + 3.
+
+</details>
+
+**9.8** A node was terminated without a drain, and 150 of 150 requests from outside still got their answer. Name the
+three things that made that possible.
+
+<details><summary>Answer</summary>
+
+The spread (the other node had pods to answer), readiness and Envoy (the dead pods left the endpoints at once), and
+Karpenter (the missing capacity came back in 26-32 s). The worker's part: its messages in flight came back after the
+visibility timeout, so nothing was lost either.
+
+</details>
+
+**9.9** A hand edit of the Secret `config` was undone at once. By what, and why is that the same idea as Argo CD's
+`selfHeal`?
+
+<details><summary>Answer</summary>
+
+External Secrets: it watches the Secrets it owns and writes the value from Secrets Manager back. The source of truth is
+outside the cluster (Secrets Manager for secrets, git for manifests); the cluster is a mirror, and a hand change is
+drift to be corrected. A real change goes to the source: Terraform's tfvars, then an apply.
+
+</details>
+
+**9.10** The worker's role got an explicit deny on `bedrock:InvokeModel`. What did the worker do, step by step, and
+why is `retryable: false` the right call for that error?
+
+<details><summary>Answer</summary>
+
+Every call failed with `AccessDeniedException`; the app did not retry inside the call (`retryable: false`), it gave the
+message back to the queue; after three such errors in a row the worker reported itself not ready (`/readyz` 503).
+Retrying a missing right a few seconds later changes nothing, it only burns time and calls; throttling would be
+retried. The queue still tries the message again later (up to 5 receives), in case the right comes back.
+
+</details>
