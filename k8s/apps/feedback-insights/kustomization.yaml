@@ -51,7 +51,6 @@ configMapGenerator:
       disableNameSuffixHash: true
       labels:
         grafana_dashboard: "1"
-
 # The one image of the app: the api, the worker, the migration and the CronJobs, each with its own command.
 # GHCR, not ECR: an ECR address starts with the account id, and this repository is public (notes: phase D).
 # newTag: the commit SHA the image was built from; the CI writes it here (phase F). Until the first build there is
@@ -59,4 +58,4 @@ configMapGenerator:
 images:
   - name: api
     newName: ghcr.io/szino/feedback-insights-cloud-native/api
-    newTag: 91d983985c130f17bce8607093db8bfb9988eaf3
+    newTag: 9c7f906c4676fa48f550ad114e40e24a1ad4b7b7
