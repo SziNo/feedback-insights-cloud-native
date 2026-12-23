@@ -14,4 +14,4 @@ resources:
 images:
   - name: api
     newName: ghcr.io/szino/feedback-insights-cloud-native/api
-    newTag: 91d983985c130f17bce8607093db8bfb9988eaf3
+    newTag: 9c7f906c4676fa48f550ad114e40e24a1ad4b7b7
