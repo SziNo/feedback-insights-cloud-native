@@ -4681,3 +4681,67 @@ images:
     dashboards:
       searchNamespace: ALL
 ```
+
+---
+
+## Phase H: the live test
+
+The whole lab was built once, on 2026-12-23, and fixed where it broke. This section grows with the test; every fix is
+its own pull request.
+
+### H1: the build
+
+`./scripts/apply-all.sh` built bootstrap, infra (19m42s), platform and the app root in **49m37s** with one command.
+At the end: 5 nodes (2 system, 3 Karpenter), no failing pod, the GitHub values set (`CI_AWS_ENABLED=true`).
+
+### H2, finding 1: the first sync gave up, and did not come back
+
+| When                   | What happened                                                                                        |
+| ---------------------- | ---------------------------------------------------------------------------------------------------- |
+| platform built         | Argo CD starts, the ApplicationSet makes the Application, the first sync starts (wave -2)            |
+| app root still running | the ExternalSecret `db` fails: `could not get secret data from provider` (the secret comes with RDS) |
+| a few minutes later    | Argo CD's default retry (5 tries) is used up: the sync is `Failed`, nothing past wave -2 exists      |
+| about 10 minutes later | RDS is ready, `feedback-insights/db` exists, the ExternalSecret syncs (`secret created`)             |
+| and then               | **nothing**: the Application stays `OutOfSync`, no migration, no pods                                |
+
+The prediction of phase D ("the first sync fails and a later one succeeds") was wrong. **Automated sync never retries a
+failed sync of the same commit on its own**: only a new commit, a sync by hand, or the `retry` of the sync policy start
+another one. The default retry was spent in the first minutes, long before RDS was ready.
+
+**Unblocked by hand** (a sync is an `operation` written into the Application; the ApplicationSet does not touch that
+field):
+
+```bash
+kubectl -n argocd patch application feedback-insights --type merge \
+  -p '{"operation":{"initiatedBy":{"username":"szino"},"sync":{"syncStrategy":{"hook":{}}}}}'
+```
+
+`Succeeded` in about a minute: the `migrate` Job (wave -1) finished in 11 s, the api and the worker started 16 s after
+it. That one sync proved the GHCR pull, the `restricted` pod security level, MySQL over TLS with the CA bundle, and Pod
+Identity with `automountServiceAccountToken: false` (the worker is ready only after its start check read the queue's
+redrive policy through its role). The two api pods landed on two nodes in two zones.
+
+**The fix:** a `retry` in the platform's ApplicationSet: 10 tries, 10 s doubling up to 3 minutes, about 20 minutes in
+all. That covers a fresh lab's RDS. To the template too: every project with an AWS dependency built after the platform
+meets this.
+
+| Decision                    | Chosen                                      | Rejected, and why                                                                                                          |
+| --------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Getting past the first sync | `retry` in the ApplicationSet's sync policy | `apply-all.sh` syncs by hand after the app root (a script step GitOps should not need; a rebuilt cluster would fail again) |
+| How long                    | about 20 minutes                            | `limit: -1`, retry for ever (a real error would retry silently instead of showing up as `Failed`)                          |
+
+`terraform/platform/modules/gitops/charts/gitops-apps/templates/applicationset.yaml` (the new lines)
+
+```yaml
+        # A failed sync is tried again, for about 20 minutes: 10 s, 20 s, 40 s, ... then every 3 minutes, 10 times.
+        # Argo CD's own default (5 tries in a few minutes) is too short for a fresh lab: an app's first sync can
+        # wait on something Terraform is still building (Feedback Insights, live test: its ExternalSecret db
+        # failed until RDS was ready, about 10 minutes, and the sync gave up). Automated sync never retries a
+        # failed sync of the same commit on its own: without this, only a new commit or a sync by hand helps.
+        retry:
+          limit: 10
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 3m
+```
