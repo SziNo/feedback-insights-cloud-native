@@ -1,0 +1,23 @@
+# Prometheus scrapes the app's /metrics: the api's (port "http") and the worker's (port "health"). A PodMonitor, not
+# a ServiceMonitor: the worker has no Service (nothing calls it), and a Service only for the scrape would be one
+# more object to keep in step. The platform's Prometheus selects every PodMonitor of every namespace
+# (podMonitorSelectorNilUsesHelmValues: false), so no special label is needed.
+# /metrics is not under /api: the HTTPRoute does not send it out, only Prometheus inside the cluster reaches it.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: feedback-insights
+spec:
+  selector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [api, worker]
+  podMetricsEndpoints:
+    # Each endpoint applies to the pods that HAVE a port of that name: the api has http, the worker health.
+    - port: http
+      path: /metrics
+      interval: 30s
+    - port: health
+      path: /metrics
+      interval: 30s

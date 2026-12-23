@@ -4440,3 +4440,244 @@ gh api -X PATCH "repos/$REPO" --silent \
   -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false \
   -F allow_auto_merge=true -F delete_branch_on_merge=true
 ```
+
+**After the merge (phase F):** the first deploy went through on its own. The image was built in 31 seconds, the bot
+opened pull request #9 (`deploy: api 91d9839`, author `app/szino-fi-deploy-bot`, auto-merge on), the 7 checks ran on
+it, and the bot's merge put the SHA into both kustomizations (`git log` shows `szino-fi-deploy-bot[bot]` as the
+author). The package came out **public** without a click: it is linked to this public repository by the image's
+`org.opencontainers.image.source` label and takes its visibility. Checked without logging in, the way the cluster pulls:
+`docker logout ghcr.io; docker manifest inspect ghcr.io/szino/feedback-insights-cloud-native/api:<sha>`.
+
+---
+
+## Phase G: metrics, the dashboard, the alerts
+
+### What was done
+
+- **`podmonitor.yaml`**: Prometheus scrapes the api's and the worker's `/metrics` every 30 seconds.
+- **`prometheusrule.yaml`**: four alerts: the dead-letter queue, Bedrock retries, no ready worker, 5xx answers.
+- **`dashboards/feedback-insights.json`**: the Grafana dashboard, a ConfigMap made by kustomize, labelled for
+  Grafana's sidecar.
+- **The platform:** Grafana's sidecar looks for dashboards in every namespace (`searchNamespace: ALL`).
+
+All three are in the app's folder: Argo CD deploys the app's monitoring together with the app.
+
+### What GitOps changed
+
+**The helpdesk project's dashboard was Terraform's** (`terraform/app/dashboard.tf`): a ConfigMap written into the
+`monitoring` namespace, because Grafana's sidecar looked only there. Here Argo CD may not write into `monitoring` (a
+platform namespace, denied in the AppProject), so the sidecar now looks everywhere, and the dashboard is a file next to
+the manifests. A change of the dashboard is a pull request; a rollback of a release takes its dashboard back too.
+
+**A PodMonitor, not a ServiceMonitor.** The worker has no Service (nothing calls it); a Service only for the scrape
+would be one more object to keep in step. The PodMonitor finds the pods by their labels and the port by its name.
+
+### What the AI part needs here
+
+| Panel or alert                            | From                                                                            | Why it matters                                                                                  |
+| ----------------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| **Bedrock cost estimate (range)**         | `provider_tokens_total` × the app's list prices (0.078 / 0.312 USD per million) | the model's cost in USD on the dashboard, minutes after it is spent; the bill comes a day later |
+| Tokens per minute                         | `provider_tokens_total` by direction                                            | what the bill is made of: output tokens cost four times as much                                 |
+| Model call time p50 / p95                 | `provider_call_duration_seconds`                                                | one call tags a batch of up to 10 items: a slow model slows the whole queue                     |
+| Model retries, `BedrockRetriesHigh`       | `provider_retries_total` by reason                                              | throttling: the account's quota for the model is too low                                        |
+| Items failed, `FeedbackItemsDeadLettered` | `worker_items_total{result="failed"}`                                           | **the dead-letter alert**: SQS gave up after 5 receives; a person has to reprocess the item     |
+| `WorkerNotReady`                          | `kube_pod_status_ready` of the worker                                           | the worker's `/readyz` turns 503 after three provider errors in a row: nothing is tagged        |
+
+**Why not the queue's own depth?** The DLQ's message count is a CloudWatch metric of SQS; Prometheus does not have it
+without an exporter (one more component with an AWS role). The worker's own counter says the same thing one step
+later: the drain moves every dead-lettered message into a `failed` item and counts it. So the alert fires when an item
+really failed, not when a message sits in a queue.
+
+### Decisions
+
+| Decision                     | Chosen                                                                      | Rejected, and why                                                                                                  |
+| ---------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Where the dashboard lives    | a ConfigMap in the app's folder, Grafana's sidecar looks in every namespace | Terraform writing it into `monitoring` as in the helpdesk project (two tools deploying one app)                    |
+| The scrape                   | one PodMonitor, two named ports                                             | ServiceMonitors (a Service for the worker only for this)                                                           |
+| The dead-letter alert        | the worker's `failed` counter                                               | the SQS `ApproximateNumberOfMessagesVisible` of the DLQ (CloudWatch: an exporter, its role, its cost)              |
+| Where an alert goes          | nowhere yet: Grafana and Prometheus show it                                 | an Alertmanager receiver (a platform setting; e-mail or Slack would need a secret and an address, not a lab's job) |
+| The cost on the dashboard    | tokens × the app's own prices                                               | Cost Explorer (a day late, and not in Grafana)                                                                     |
+| The data sources in the JSON | variables (`${prometheus}`, `${loki}`)                                      | fixed uids (Loki's uid is made when Grafana starts: a rebuilt lab would break the panels)                          |
+
+### How to check it (phase H)
+
+```bash
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80   # Grafana: Dashboards -> Feedback Insights
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090    # Prometheus: Status -> Targets, Alerts
+```
+
+### The code, with its comments
+
+`dashboards/feedback-insights.json` is a Grafana export (generated JSON, 18 panels): named, not shown.
+
+`k8s/apps/feedback-insights/podmonitor.yaml`
+
+```yaml
+# Prometheus scrapes the app's /metrics: the api's (port "http") and the worker's (port "health"). A PodMonitor, not
+# a ServiceMonitor: the worker has no Service (nothing calls it), and a Service only for the scrape would be one
+# more object to keep in step. The platform's Prometheus selects every PodMonitor of every namespace
+# (podMonitorSelectorNilUsesHelmValues: false), so no special label is needed.
+# /metrics is not under /api: the HTTPRoute does not send it out, only Prometheus inside the cluster reaches it.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: feedback-insights
+spec:
+  selector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [api, worker]
+  podMetricsEndpoints:
+    # Each endpoint applies to the pods that HAVE a port of that name: the api has http, the worker health.
+    - port: http
+      path: /metrics
+      interval: 30s
+    - port: health
+      path: /metrics
+      interval: 30s
+```
+
+`k8s/apps/feedback-insights/prometheusrule.yaml`
+
+```yaml
+# The app's alerts, evaluated by the platform's Prometheus (ruleSelectorNilUsesHelmValues: false: every
+# PrometheusRule of every namespace). There is no Alertmanager receiver in this lab: a firing alert shows in
+# Grafana (Alerting -> Alert rules) and in Prometheus (/alerts). A receiver (e-mail, Slack) is one setting of the
+# platform, the rules would not change.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: feedback-insights
+spec:
+  groups:
+    - name: feedback-insights
+      rules:
+        # The dead-letter queue: SQS gave up on a message after 5 receives, and the worker's drain marked its item
+        # "failed". Each one is an item nobody will tag without a person (reprocess it from the admin page).
+        - alert: FeedbackItemsDeadLettered
+          expr: sum(increase(worker_items_total{namespace="feedback-insights", result="failed"}[15m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanize }} feedback item(s) went to the dead-letter queue in 15 minutes"
+            description: >-
+              The model kept failing on them (5 receives). Look at the worker's logs and the "Model retries" panel;
+              once the cause is fixed, reprocess the failed items from the admin page.
+
+        # The model is failing: retries keep coming for 10 minutes (throttling, an outage, a quota too low).
+        - alert: BedrockRetriesHigh
+          expr: sum(rate(provider_retries_total{namespace="feedback-insights"}[5m])) > 0.2
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Bedrock calls are being retried ({{ $value | humanize }} per second)"
+            description: >-
+              More than one retry every 5 seconds for 10 minutes. Throttling usually means the account's Bedrock quota
+              for the model; an error reason points at the model or the region.
+
+        # The worker is up but not ready: its /readyz turns 503 after three provider errors in a row without a retry.
+        - alert: WorkerNotReady
+          expr: sum(kube_pod_status_ready{namespace="feedback-insights", pod=~"worker-.*", condition="true"}) < 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "No ready worker for 10 minutes: nothing is being tagged"
+            description: >-
+              kubectl -n feedback-insights describe pod -l app.kubernetes.io/name=worker. Not ready after provider
+              errors: the model or its rights (the worker's role). CrashLoop at start: SQS_MAX_RECEIVES against the
+              queue's redrive policy, or the database.
+
+        # The api answers with server errors.
+        - alert: ApiServerErrors
+          expr: |
+            sum(rate(http_requests_total{namespace="feedback-insights", status=~"5.."}[5m]))
+              / clamp_min(sum(rate(http_requests_total{namespace="feedback-insights"}[5m])), 1e-9) > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of the api's answers are 5xx"
+            description: The "Warnings and errors" panel of the Feedback Insights dashboard shows the logs.
+```
+
+`k8s/apps/feedback-insights/kustomization.yaml`
+
+```yaml
+# Feedback Insights on the platform: everything of the app that runs in the cluster. Argo CD deploys this folder
+# (the platform's ApplicationSet: k8s/apps/<folder> -> Application and namespace "feedback-insights").
+# NOT here, on purpose: the namespace (Argo CD creates it), anything cluster-wide (the External Secrets operator and
+# the ClusterSecretStore: terraform/app), and any value with the account id in it (they come from Secrets Manager).
+#
+# The order of a sync (argocd.argoproj.io/sync-wave, lowest first; Argo CD waits until a wave is healthy):
+#   -2  the ServiceAccounts, the ExternalSecrets (-> Secrets db, config, admin), the RDS CA ConfigMap
+#   -1  the migrate Job (a Sync hook): the schema first, with the secrets already there
+#    0  everything else: the api, the worker, the CronJobs
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# On every object, for kubectl get -l. Not on the selectors: a Deployment's selector cannot be changed later.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: feedback-insights
+    includeSelectors: false
+resources:
+  - serviceaccounts.yaml
+  - externalsecrets.yaml
+  - migrate-job.yaml
+  - api-deployment.yaml
+  - api-service.yaml
+  - api-httproute.yaml
+  - api-hpa.yaml
+  - api-pdb.yaml
+  - worker-deployment.yaml
+  - cronjob-digest.yaml
+  - cronjob-cleanup.yaml
+  - podmonitor.yaml # Prometheus scrapes the api and the worker (phase G)
+  - prometheusrule.yaml # the app's alerts: the dead-letter queue, the model, the worker, the api (phase G)
+# The RDS certificate authorities of eu-west-1 (public certificates, no secret): the app verifies the database's
+# certificate with them (DB_TLS_CA_PATH). Not in the image: the app's image knows nothing about AWS.
+# Source: https://truststore.pki.rds.amazonaws.com/eu-west-1/eu-west-1-bundle.pem
+# A fixed name (no content hash): the one-off create-admin Job (k8s/jobs/create-admin) mounts it too, and that folder
+# cannot know the hash. A new bundle (rare) then needs a restart: kubectl -n feedback-insights rollout restart deploy.
+configMapGenerator:
+  - name: rds-ca
+    files:
+      - rds-ca/eu-west-1-bundle.pem
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        argocd.argoproj.io/sync-wave: "-2"
+  # The app's Grafana dashboard, from the JSON file (edit it in Grafana, export, save it in dashboards/). The
+  # platform's Grafana loads every ConfigMap labelled grafana_dashboard=1, in any namespace (its sidecar:
+  # searchNamespace ALL), so the dashboard ships with the app, in git, like the rest. A fixed name: no pod mounts it.
+  - name: feedback-insights-dashboard
+    files:
+      - dashboards/feedback-insights.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"
+
+# The one image of the app: the api, the worker, the migration and the CronJobs, each with its own command.
+# GHCR, not ECR: an ECR address starts with the account id, and this repository is public (notes: phase D).
+# newTag: the commit SHA the image was built from; the CI writes it here (phase F). Until the first build there is
+# no image, and the pods wait in ImagePullBackOff.
+images:
+  - name: api
+    newName: ghcr.io/szino/feedback-insights-cloud-native/api
+    newTag: 91d983985c130f17bce8607093db8bfb9988eaf3
+```
+
+`terraform/platform/modules/observability/values/kube-prometheus-stack.yaml` (the new lines)
+
+```yaml
+  # Dashboards from ConfigMaps labelled grafana_dashboard=1 in EVERY namespace, not only monitoring: a project ships
+  # its dashboard with its app, in git (Argo CD may not write into monitoring, a platform namespace).
+  # Any namespace can add a dashboard this way; it shows nothing new: every dashboard reads the same data sources,
+  # which already see the whole cluster.
+  sidecar:
+    dashboards:
+      searchNamespace: ALL
+```

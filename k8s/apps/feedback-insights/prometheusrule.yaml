@@ -1,0 +1,60 @@
+# The app's alerts, evaluated by the platform's Prometheus (ruleSelectorNilUsesHelmValues: false: every
+# PrometheusRule of every namespace). There is no Alertmanager receiver in this lab: a firing alert shows in
+# Grafana (Alerting -> Alert rules) and in Prometheus (/alerts). A receiver (e-mail, Slack) is one setting of the
+# platform, the rules would not change.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: feedback-insights
+spec:
+  groups:
+    - name: feedback-insights
+      rules:
+        # The dead-letter queue: SQS gave up on a message after 5 receives, and the worker's drain marked its item
+        # "failed". Each one is an item nobody will tag without a person (reprocess it from the admin page).
+        - alert: FeedbackItemsDeadLettered
+          expr: sum(increase(worker_items_total{namespace="feedback-insights", result="failed"}[15m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanize }} feedback item(s) went to the dead-letter queue in 15 minutes"
+            description: >-
+              The model kept failing on them (5 receives). Look at the worker's logs and the "Model retries" panel;
+              once the cause is fixed, reprocess the failed items from the admin page.
+
+        # The model is failing: retries keep coming for 10 minutes (throttling, an outage, a quota too low).
+        - alert: BedrockRetriesHigh
+          expr: sum(rate(provider_retries_total{namespace="feedback-insights"}[5m])) > 0.2
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Bedrock calls are being retried ({{ $value | humanize }} per second)"
+            description: >-
+              More than one retry every 5 seconds for 10 minutes. Throttling usually means the account's Bedrock quota
+              for the model; an error reason points at the model or the region.
+
+        # The worker is up but not ready: its /readyz turns 503 after three provider errors in a row without a retry.
+        - alert: WorkerNotReady
+          expr: sum(kube_pod_status_ready{namespace="feedback-insights", pod=~"worker-.*", condition="true"}) < 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "No ready worker for 10 minutes: nothing is being tagged"
+            description: >-
+              kubectl -n feedback-insights describe pod -l app.kubernetes.io/name=worker. Not ready after provider
+              errors: the model or its rights (the worker's role). CrashLoop at start: SQS_MAX_RECEIVES against the
+              queue's redrive policy, or the database.
+
+        # The api answers with server errors.
+        - alert: ApiServerErrors
+          expr: |
+            sum(rate(http_requests_total{namespace="feedback-insights", status=~"5.."}[5m]))
+              / clamp_min(sum(rate(http_requests_total{namespace="feedback-insights"}[5m])), 1e-9) > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of the api's answers are 5xx"
+            description: The "Warnings and errors" panel of the Feedback Insights dashboard shows the logs.
