@@ -9,9 +9,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Iterable
 
-from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from feedback_insights.client_ip import client_ip
@@ -38,20 +36,32 @@ def _header(scope: Scope, name: bytes) -> str | None:
     return None
 
 
-def _route_template(routes: Iterable[BaseRoute], scope: Scope) -> str:
-    for route in routes:
-        match, _ = route.matches(scope)
-        if match == Match.FULL:
-            return str(getattr(route, "path", "unmatched"))
+def _route_template(scope: Scope) -> str:
+    """The route's template (/api/feedback/{item_id}), never the raw path: a
+    metric label per raw path would be one time series per feedback id.
+
+    The router writes the matched route into the scope (scope["route"]). Since
+    FastAPI 0.16x an included router keeps its own routes, so that route's
+    path is relative to its router (/feedback/{item_id}, without /api): the
+    prefix is the part of the real path in front of what the route's own
+    pattern matches. The app's prefixes have no parameters, so it is plain text.
+    No route (a 404, or a 405 that matched no method) -> "unmatched".
+    """
+    route = scope.get("route")
+    template = getattr(route, "path", None)
+    pattern = getattr(route, "path_regex", None)
+    if not isinstance(template, str) or pattern is None:
+        return "unmatched"
+    path: str = scope["path"]
+    for start in range(len(path)):
+        if (start == 0 or path[start] == "/") and pattern.match(path[start:]):
+            return path[:start] + template
     return "unmatched"
 
 
 class RequestMiddleware:
-    def __init__(
-        self, app: ASGIApp, *, routes: Iterable[BaseRoute], trusted_proxies: tuple[Network, ...]
-    ) -> None:
+    def __init__(self, app: ASGIApp, *, trusted_proxies: tuple[Network, ...]) -> None:
         self.app = app
-        self.routes = routes
         self.trusted_proxies = trusted_proxies
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -117,7 +127,7 @@ class RequestMiddleware:
             duration = time.perf_counter() - start
             method = scope["method"]
             path = scope["path"]
-            route = _route_template(self.routes, scope)
+            route = _route_template(scope)
             HTTP_REQUESTS.labels(method, route, str(status)).inc()
             HTTP_REQUEST_DURATION.labels(method, route).observe(duration)
             if path not in _QUIET_PATHS:

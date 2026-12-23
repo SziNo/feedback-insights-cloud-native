@@ -4745,3 +4745,74 @@ meets this.
             factor: 2
             maxDuration: 3m
 ```
+
+### H3, H4: the admin, the frontend, the first import
+
+- `kubectl apply -k k8s/jobs/create-admin`: `admin created` in 4 s (the one-off Job, the `admin` Secret, TLS).
+- `gh workflow run deploy-frontend.yml`, approved in the browser: build, S3, CloudFront in 46 s (the frontend role
+  through GitHub OIDC, the `production` environment).
+- The login worked through the whole chain: CloudFront → VPC origin → internal NLB → Envoy → api → RDS.
+- **No CSP error** in the browser console. The two messages there are not errors: `401` from `/api/auth/me` (the
+  frontend asks for a session before the login) and React Router's `No HydrateFallback element` warning (an app
+  detail, nothing to do with the platform).
+- The headers, checked with `curl -sSI`: the CSP, HSTS (one year), `nosniff`, `DENY` and the referrer policy on the
+  API's answers, even on an error; `index.html` with `cache-control: no-cache`. The `405` there is `curl -I`'s HEAD
+  request: the API's GET routes do not take HEAD.
+- The sample (`feedback.csv`, 4000 rows, 587 KB) imported through the UI: 4000 new, 0 duplicate, 0 invalid.
+
+### H4, H5: the real AI tagging, the dashboard
+
+The worker tagged with **Amazon Nova Lite** through Pod Identity: no key anywhere. Per batch of 10: about 3.5 s,
+about 1870 input and 740 output tokens, `stopReason: tool_use` (the forced tool: structured tags), `retried: 0`.
+So 4000 items take about 25-40 minutes with one worker, and cost about **0.15 USD**: a third of phase B's 0.42 USD,
+which was scaled from the app's 500-row eval (its calls carried more context per row). The bill decides (H12).
+
+The dashboard appeared on its own (the ConfigMap in the app's namespace, Grafana's sidecar looking in every
+namespace). Its cost panel showed 0.021 USD after 568 items: 0.15 USD for 4000, the same as the logs.
+
+### H5, finding 2: every API request was labelled `route="unmatched"`
+
+The api's `/metrics` had only `http_requests_total{method="GET",route="unmatched",status="200"}`: no `/readyz`, no
+`/api/auth/me`. The latency panel by route had one line. The app's own test was green.
+
+**Why the test missed it:** the app labels a request with the template of the route that matched it. It walked the
+app's route list, and since FastAPI 0.16x an `include_router` adds one wrapper (`_IncludedRouter`, no `path`) instead of
+copying the routes, so every real route fell through to "unmatched". The test added its routes to the app directly,
+the one case that still worked.
+
+**The fix (in the app):** the label comes from `scope["route"]`, the route the router actually matched, plus the
+router's prefix (the part of the real path in front of what the route's own pattern matches). A new test includes a
+router with a prefix, as the app does: it failed on the old code (1 failed, 10 passed) and passes on the new.
+
+**And the dashboard:** "Items failed" and "API 5xx share" showed `No data` until the first failure (a counter has no
+series before it): `or vector(0)` makes them 0.
+
+**The deploy of this fix is itself a test:** the merge changes `apps/api`, so `deploy-api` builds a new image, the bot
+opens its pull request, the checks run, it merges, and Argo CD rolls the api and the worker over, in the middle of
+the tagging. The worker's in-flight messages must come back after the visibility timeout.
+
+`apps/api/src/feedback_insights/middleware.py` (the new function)
+
+```python
+def _route_template(scope: Scope) -> str:
+    """The route's template (/api/feedback/{item_id}), never the raw path: a
+    metric label per raw path would be one time series per feedback id.
+
+    The router writes the matched route into the scope (scope["route"]). Since
+    FastAPI 0.16x an included router keeps its own routes, so that route's
+    path is relative to its router (/feedback/{item_id}, without /api): the
+    prefix is the part of the real path in front of what the route's own
+    pattern matches. The app's prefixes have no parameters, so it is plain text.
+    No route (a 404, or a 405 that matched no method) -> "unmatched".
+    """
+    route = scope.get("route")
+    template = getattr(route, "path", None)
+    pattern = getattr(route, "path_regex", None)
+    if not isinstance(template, str) or pattern is None:
+        return "unmatched"
+    path: str = scope["path"]
+    for start in range(len(path)):
+        if (start == 0 or path[start] == "/") and pattern.match(path[start:]):
+            return path[:start] + template
+    return "unmatched"
+```

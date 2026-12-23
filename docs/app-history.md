@@ -47,3 +47,8 @@ development stays in the app repository). The first `app-image` run failed at on
 (`apps/api/scripts/elasticmq.conf`, the queues unchanged), and the script reads it from there. The app's CI was copied as `.github/workflows/app-ci.yml` with its jobs
 renamed `app-*`; its own lint job was left out, because the platform's `workflow-lint` already runs actionlint and
 zizmor. Changes to the app from now on are made here.
+
+**In the live test (phase H):** the HTTP metrics labelled every request `route="unmatched"`. The middleware looked
+the route up in the app's route list, and FastAPI 0.16x keeps an included router's routes behind one wrapper, so no
+real route matched. It now takes the route the router matched (`scope["route"]`) plus its router's prefix. A test
+with an included router covers it; the old test only had routes added to the app directly.
