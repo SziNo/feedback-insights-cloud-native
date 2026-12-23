@@ -30,8 +30,11 @@ spec:
       nodeSelector:
         node-role: apps
       topologySpreadConstraints:
-        # Never two pods on one node: a spot interruption takes one node, so at most one pod (the helpdesk
-        # project's live test lost the backend for seconds with both pods on one spot node).
+        # Evenly over the nodes: two nodes may differ by at most one api pod (maxSkew 1), so 2 pods sit on 2
+        # nodes, 6 pods 3 + 3. A spot interruption then takes at most about half of them, never all (the helpdesk
+        # project's live test lost the backend for seconds with both pods on one spot node). The price, seen in
+        # this project's live test: when a node goes, Karpenter may start a node per pending pod to keep the
+        # skew; consolidation removes the extra nodes later.
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule

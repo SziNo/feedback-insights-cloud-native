@@ -4816,3 +4816,147 @@ def _route_template(scope: Scope) -> str:
             return path[:start] + template
     return "unmatched"
 ```
+
+### H6: the real client IP
+
+`curl` to `/api/auth/me` through CloudFront, then the api's log: `"ip": "89.x.x.x"`, the machine's public address
+(the same as `checkip.amazonaws.com`), not a `10.0.x.x` of the VPC origin, the NLB or Envoy. The app's default
+`TRUSTED_PROXY_CIDRS` (private and loopback ranges) was enough: it walks `X-Forwarded-For` from the right, skips the
+trusted hops, and stops at the first address outside them. No VPC range had to go into git. The per-IP login limit
+(20 in 15 minutes) therefore counts real clients, not one shared proxy address.
+
+### H7: a big upload
+
+A file of **50 000 rows, 7.3 MB** (the app's generator: `generate --count 50000`, seed 42) through the UI, as a
+**dry run** only: 46 000 new, 4000 already imported (the same seed: the first 4000 are the sample), 0 invalid, in
+**1.9 s** (`POST /api/imports`, `durationMs: 1913.7`). The whole path takes the body; CloudFront's 30-second origin
+timeout is far away, so `origin_read_timeout` stays at its default: measured, not guessed. Not run: the real import
+of the 46 000 rows (about 1.7 USD of tagging). The dry run reads and validates every row the same way, so the path and
+the body size are what it measured.
+
+### H8: the load test
+
+k6 inside the cluster (in `default`: the app's namespace is `restricted`, k6's image is not built for it), 50 virtual
+users for 4 minutes against `GET /api/feedback?pageSize=100`, signed in with a session cookie taken through
+CloudFront (the value never printed):
+
+| Measure                    | Value                                                |
+| -------------------------- | ---------------------------------------------------- |
+| requests                   | 24 001, about 100 per second                         |
+| failed                     | **0**                                                |
+| response time avg / median | 500 ms / 435 ms                                      |
+| p90 / p95 / max            | 826 ms / 988 ms / 2.95 s                             |
+| data                       | 1.0 GB (a page of 100: about 43 KB)                  |
+| the HPA                    | 2 → **6** pods, CPU 263 % of the request at the peak |
+
+Zero errors while the HPA added four pods: readiness kept new pods out of the traffic until they could answer. At 6
+pods (the ceiling) the CPU was still 110 % of the target: the api is CPU-bound on these pages, so the latency grew.
+For real traffic the answers would be a higher `maxReplicas` (and then Karpenter), smaller pages or a cache; for a lab
+the ceiling is on purpose. **Karpenter did not start a node here:** 6 × 200m fitted on the two existing ones, and
+Karpenter acts only on a pending pod.
+
+**A wrong comment found:** `api-deployment.yaml` said "never two pods on one node". `maxSkew: 1` means two nodes may
+differ by **at most one** pod: 2 pods sit on 2 nodes, 6 pods 3 + 3. The rule worked; its description was wrong, and is
+fixed (and so is this phase E claim).
+
+### H9: a node killed under traffic
+
+The node with the worker and three api pods was terminated with `aws ec2 terminate-instances`, no drain, while a loop
+asked `/api/auth/me` through CloudFront once a second for 150 seconds.
+
+| After   | What happened                                                                                              |
+| ------- | ---------------------------------------------------------------------------------------------------------- |
+| 0 s     | the pods on the node `Terminating`; their replacements `Pending`                                           |
+| 1 s     | the worker runs on another node (ready at 16 s)                                                            |
+| 0-25 s  | the three api pods stay `Pending`: the other node already had three, and the spread allows no fourth there |
+| 26-32 s | **Karpenter started three new spot nodes**, one per pod                                                    |
+| 41-63 s | all three new api pods ready                                                                               |
+
+**From outside: 150 of 150 answers were the expected `401`. Nobody noticed.** The node also held Argo CD's server,
+repo server and Redis, Grafana, kube-state-metrics and `loki-0`: all came back; `loki-0` (a StatefulSet on an EBS
+volume) in the same zone, because a volume is tied to its zone, so Karpenter started the node there. All Karpenter
+nodes were spot, of mixed types (`t8i.medium`, `m8azn.medium`): Karpenter takes what is cheap and available.
+
+The shutdown was graceful: Bottlerocket tells the kubelet, the pods end `Completed`. **The price of the spread:** a
+node per pending pod. Kept, because the alternative (`ScheduleAnyway`) would let two api pods share a node at 2
+replicas, the helpdesk lesson; **consolidation** took the extra nodes back once the HPA scaled down: the worker was
+moved by it at 14:52 (`SIGTERM`, `worker stopped` in 2 s), unasked.
+
+### H5 again: the tagging survived two worker replacements
+
+`select status, count(*) from feedback` after it: **`{'done': 4000}`**. The worker was replaced twice while tagging,
+once by the deploy of the metrics fix, once by the killed node. Nothing was lost and nothing failed: what a stopped
+worker had in hand came back after the visibility timeout and was tagged by the next one. That is the queue and its
+dead-letter queue doing their job.
+
+### H10: the model refused, on purpose
+
+**First try, the model id:** `kubectl patch secret config` with a wrong `BEDROCK_MODEL_ID`, then a restart of the
+worker. The worker still read `v1:0`: **External Secrets wrote the right value back at once.** It watches the Secrets
+it owns, not only every hour: Secrets Manager is the source, the cluster a mirror, like git for Argo CD.
+
+**Second try, the rights:** an explicit deny on the worker's role (`aws iam put-role-policy ... h10-deny-bedrock`,
+`Deny bedrock:InvokeModel`), and 10 items reprocessed from the admin page:
+
+- every call: `AccessDeniedException ... with an explicit deny in an identity-based policy`, from the session
+  `assumed-role/feedback-insights-worker/eks-feedback-i-worker-...`: Pod Identity's;
+- the app marked it `retryable: false` (no retry inside the call; the message goes back to the queue);
+- `provider unavailable, inARow: 3`: the worker turned **not ready** (`0/1`), its `/readyz` answered 503.
+
+The deny was removed before the teardown. **Not waited for:** the five receives (about 10 minutes) after which SQS
+moves the messages to the dead-letter queue, the drain's `failed`, and the two alerts (`FeedbackItemsDeadLettered`,
+`WorkerNotReady`). Szino ended the test there; the alert rules are in Prometheus, firing on a real failure is not yet
+shown. An open point for a next run.
+
+### H11: the teardown
+
+`./scripts/teardown.sh`: **19m52s**, then `./scripts/cost-guardian.sh destroy` (11 resources). Checked by hand, each
+service asked directly: 0 instances, 0 NAT gateways, 0 RDS instances, 0 CloudFront distributions, 0 EKS clusters, 0
+Elastic IPs. The 61 resources the tagging API still listed were deleted ones (that API forgets slowly). The GitHub CI
+was switched off by the teardown's first step. Left in the account: the IAM OIDC provider for GitHub, there before
+this project (free; whether the teardown should remove it is for the template).
+
+### H12: the bill
+
+To be checked the next day in Cost Explorer (the data comes with a day's delay):
+
+```bash
+aws ce get-cost-and-usage --time-period Start=2026-12-23,End=2026-12-24 --granularity DAILY --metrics UnblendedCost \
+  --group-by Type=DIMENSION,Key=SERVICE \
+  --query 'ResultsByTime[0].Groups[?to_number(Metrics.UnblendedCost.Amount) > `0.001`].[Keys[0], Metrics.UnblendedCost.Amount]' \
+  --output text | sort -k2 -rn
+```
+
+The estimate it is compared with: about 0.41 USD per hour for about 3 hours of the lab, about 0.15 USD of Bedrock.
+
+### The live test in numbers
+
+| Step                    | Result                                                                                 |
+| ----------------------- | -------------------------------------------------------------------------------------- |
+| the build               | 49m37s, one command                                                                    |
+| the first sync          | stuck on RDS; fixed with a `retry` (PR #13), applied live                              |
+| the admin, the frontend | 4 s; 46 s (with the approval)                                                          |
+| the browser             | the login, no CSP error, every header, 4000 rows imported                              |
+| the AI                  | 4000 of 4000 tagged, about 0.15 USD (a third of the estimate)                          |
+| the route label         | every request `unmatched`: fixed in the app (PR #14), deployed by GitOps while tagging |
+| the client IP           | the real public address                                                                |
+| a 7.3 MB upload         | 1.9 s (dry run)                                                                        |
+| the load test           | 24 001 requests, 0 errors, the HPA 2 → 6                                               |
+| a node killed           | 150 of 150 answers, Karpenter replaced it in 26-32 s                                   |
+| the model refused       | not ready after 3 errors; External Secrets undid a hand edit                           |
+| the teardown            | 19m52s, nothing left that costs money                                                  |
+
+### To the template
+
+What this project found that every project on the template would meet:
+
+| What                                                                   | Why                                                                                     |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| the ApplicationSet's `retry` (about 20 minutes)                        | a first sync that waits for Terraform gives up for good with Argo CD's default (H2)     |
+| `set -o pipefail` (or `shell: bash`) in the CI's kustomize step        | a failing kustomize went green (phase E)                                                |
+| an empty `ecr_repositories` allowed                                    | a project on GHCR needs no ECR; the `ecr-push` policy breaks on an empty list (phase D) |
+| Grafana's sidecar in every namespace                                   | a project's dashboard ships with its app, in git (phase G)                              |
+| `pod-security.kubernetes.io/enforce: restricted` on project namespaces | a project cannot lower it from git (phase E)                                            |
+| `external-secrets` in the AppProject's denied namespaces               | an app folder of that name could deploy into the operator's namespace (H2)              |
+| the teardown and the GitHub OIDC provider                              | left behind; on purpose or a gap? (phase B, H11)                                        |
+| the cost guardian's AI summary                                         | still to check whether it ever worked (`estimated: true`); off here                     |
