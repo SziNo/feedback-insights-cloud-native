@@ -20,6 +20,7 @@ through the internal Gateway). Phase I ends with a "helpdesk vs Feedback Insight
 5. [Phase D: the account id, the scripts](#5-phase-d-the-account-id-the-scripts)
 6. [Phase E: the app's manifests](#6-phase-e-the-apps-manifests)
 7. [Phase F: the deploy](#7-phase-f-the-deploy)
+8. [Phase G: metrics, the dashboard, the alerts](#8-phase-g-metrics-the-dashboard-the-alerts)
 
 ## 1. Phase 0: the repository
 
@@ -536,5 +537,74 @@ difference?
 The backend's change was already reviewed in its own pull request, and the bot's pull request only carries the tag,
 checked by the ruleset. The frontend job holds an AWS role that can overwrite what every visitor's browser loads, and
 it runs with that role directly: the environment's approval is the human check before the role is used.
+
+</details>
+
+**7.8** The GHCR package came out public without a click. Why, and how was it checked the way the cluster sees it?
+
+<details><summary>Answer</summary>
+
+The image carries the label `org.opencontainers.image.source=https://github.com/SziNo/feedback-insights-cloud-native`,
+which links the package to the repository; a linked package takes the repository's visibility, and the repository is
+public. Checked after `docker logout ghcr.io` with `docker manifest inspect`: without any credentials, like the nodes.
+
+</details>
+
+## 8. Phase G: metrics, the dashboard, the alerts
+
+Notes: "Phase G: metrics, the dashboard, the alerts"
+
+**8.1** The helpdesk project's dashboard was a Terraform resource. Why is this one a file in the app's folder, and what
+had to change on the platform for it?
+
+<details><summary>Answer</summary>
+
+With GitOps the app's whole state, its monitoring included, is in git and deployed by Argo CD; a dashboard written by
+Terraform would mean two tools deploying one app. But Argo CD may not write into `monitoring` (a platform namespace),
+and Grafana's sidecar looked only there. So the platform's Grafana now looks for labelled ConfigMaps in every
+namespace (`searchNamespace: ALL`).
+
+</details>
+
+**8.2** Why a PodMonitor and not a ServiceMonitor?
+
+<details><summary>Answer</summary>
+
+A ServiceMonitor finds its targets through a Service, and the worker has none: nothing calls it. A Service only for
+the scrape would be one more object to keep in step. A PodMonitor selects the pods by label and the port by name.
+
+</details>
+
+**8.3** The dead-letter alert uses the worker's `worker_items_total{result="failed"}`, not the DLQ's message count.
+Why, and what does it mean when it fires?
+
+<details><summary>Answer</summary>
+
+The DLQ's count is an SQS metric in CloudWatch; Prometheus would need an exporter with its own AWS role. The worker's
+drain moves every dead-lettered message into a `failed` item and counts it, so the counter says the same, one step
+later, and only for items that really failed. It means: the model failed 5 times on an item, nobody will tag it
+automatically; fix the cause, then reprocess it from the admin page.
+
+</details>
+
+**8.4** The dashboard shows the Bedrock cost in USD. Where does the number come from, and why not trust it blindly?
+
+<details><summary>Answer</summary>
+
+`provider_tokens_total` (input and output, counted by the worker from every model call) times the app's own list
+prices (0.078 and 0.312 USD per million tokens). It is an estimate: prices change, the app's prices are settings, and a
+call that failed after using tokens may not be counted the same way. The bill (Cost Explorer) is the truth, a day
+later; phase H compares the two.
+
+</details>
+
+**8.5** `WorkerNotReady` fires, but the worker pod is `Running`. What is the likely cause, and where do you look?
+
+<details><summary>Answer</summary>
+
+Running but not ready: the worker's `/readyz` turned 503 after three provider errors in a row without a retry, so the
+model calls fail: its rights (the worker's role, the inference profile), the model, or the region. The worker's logs
+(the dashboard's logs panel) show the error. A crash loop instead would point at the start check (`SQS_MAX_RECEIVES`
+against the redrive policy) or the database.
 
 </details>

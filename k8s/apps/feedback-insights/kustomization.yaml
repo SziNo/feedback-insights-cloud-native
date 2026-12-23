@@ -26,6 +26,8 @@ resources:
   - worker-deployment.yaml
   - cronjob-digest.yaml
   - cronjob-cleanup.yaml
+  - podmonitor.yaml # Prometheus scrapes the api and the worker (phase G)
+  - prometheusrule.yaml # the app's alerts: the dead-letter queue, the model, the worker, the api (phase G)
 # The RDS certificate authorities of eu-west-1 (public certificates, no secret): the app verifies the database's
 # certificate with them (DB_TLS_CA_PATH). Not in the image: the app's image knows nothing about AWS.
 # Source: https://truststore.pki.rds.amazonaws.com/eu-west-1/eu-west-1-bundle.pem
@@ -39,6 +41,17 @@ configMapGenerator:
       disableNameSuffixHash: true
       annotations:
         argocd.argoproj.io/sync-wave: "-2"
+  # The app's Grafana dashboard, from the JSON file (edit it in Grafana, export, save it in dashboards/). The
+  # platform's Grafana loads every ConfigMap labelled grafana_dashboard=1, in any namespace (its sidecar:
+  # searchNamespace ALL), so the dashboard ships with the app, in git, like the rest. A fixed name: no pod mounts it.
+  - name: feedback-insights-dashboard
+    files:
+      - dashboards/feedback-insights.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"
+
 # The one image of the app: the api, the worker, the migration and the CronJobs, each with its own command.
 # GHCR, not ECR: an ECR address starts with the account id, and this repository is public (notes: phase D).
 # newTag: the commit SHA the image was built from; the CI writes it here (phase F). Until the first build there is
