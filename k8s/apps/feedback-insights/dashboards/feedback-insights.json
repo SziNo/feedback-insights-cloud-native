@@ -68,7 +68,7 @@
             "type": "prometheus",
             "uid": "${prometheus}"
           },
-          "expr": "sum(increase(worker_items_total{namespace=\"feedback-insights\",result=\"done\"}[$__range]))",
+          "expr": "sum(increase(worker_items_total{namespace=\"feedback-insights\",result=\"done\"}[$__range])) or vector(0)",
           "instant": true
         }
       ]
@@ -76,7 +76,7 @@
     {
       "type": "stat",
       "title": "Items failed (DLQ, range)",
-      "description": "Items the dead-letter drain marked failed: each one went through 5 receives without success.",
+      "description": "Items the dead-letter drain marked failed: each one went through 5 receives without success. 0 until the first failure: the counter has no series before it (or vector(0)).",
       "id": 2,
       "datasource": {
         "type": "prometheus",
@@ -108,7 +108,7 @@
             "type": "prometheus",
             "uid": "${prometheus}"
           },
-          "expr": "sum(increase(worker_items_total{namespace=\"feedback-insights\",result=\"failed\"}[$__range]))",
+          "expr": "sum(increase(worker_items_total{namespace=\"feedback-insights\",result=\"failed\"}[$__range])) or vector(0)",
           "instant": true
         }
       ]
@@ -190,7 +190,7 @@
             "type": "prometheus",
             "uid": "${prometheus}"
           },
-          "expr": "sum(rate(http_requests_total{namespace=\"feedback-insights\",status=~\"5..\"}[5m])) / clamp_min(sum(rate(http_requests_total{namespace=\"feedback-insights\"}[5m])), 1e-9)",
+          "expr": "(sum(rate(http_requests_total{namespace=\"feedback-insights\",status=~\"5..\"}[5m])) or vector(0)) / clamp_min(sum(rate(http_requests_total{namespace=\"feedback-insights\"}[5m])), 1e-9)",
           "instant": true
         }
       ]

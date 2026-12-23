@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable
 
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from prometheus_client import REGISTRY
 
 from feedback_insights.app import create_app
@@ -147,3 +147,32 @@ def test_metrics_use_the_route_template(app_with_test_routes: FastAPI) -> None:
     assert _sample("http_requests_total", unmatched) == before_unmatched + 1
     assert "/api/items/1" not in body
     assert "http_request_duration_seconds_bucket" in body
+
+
+def test_metrics_use_the_template_of_an_included_router(
+    make_settings: Callable[..., Settings],
+) -> None:
+    # The app's real routes come from routers included with a prefix (/api): their
+    # template must include it. The routes above are added to the app directly,
+    # which hid that every real route was labelled "unmatched" (live test H5).
+    router = APIRouter(prefix="/api")
+
+    @router.get("/things/{thing_id}")
+    async def get_thing(thing_id: int) -> dict[str, int]:
+        return {"id": thing_id}
+
+    app = create_app(make_settings())
+    app.include_router(router)
+    labels = {"method": "GET", "route": "/api/things/{thing_id}", "status": "200"}
+    health = {"method": "GET", "route": "/healthz", "status": "200"}
+    before, before_health = (
+        _sample("http_requests_total", labels),
+        _sample("http_requests_total", health),
+    )
+
+    with make_client(app) as client:
+        client.get("/api/things/7")
+        client.get("/healthz")
+
+    assert _sample("http_requests_total", labels) == before + 1
+    assert _sample("http_requests_total", health) == before_health + 1

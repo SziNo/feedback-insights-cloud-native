@@ -636,3 +636,26 @@ Twenty minutes covers what a fresh lab waits for (RDS, about 10-15). A real erro
 for ever without end, and the Application would show "retrying" instead of `Failed`: the error would be harder to see.
 
 </details>
+
+**9.3** The app had a test for the route label, and it was green, yet in the cluster every request was
+`route="unmatched"`. What did the test not cover?
+
+<details><summary>Answer</summary>
+
+The test added its routes to the app directly (`@app.get`). The real app includes routers with a prefix
+(`APIRouter(prefix="/api")`), and since FastAPI 0.16x an included router sits in the route list as one wrapper with no
+`path`: the middleware's walk over the list never found a template. A test is only as good as its likeness to the
+real wiring: the new one includes a router with a prefix, and it fails on the old code.
+
+</details>
+
+**9.4** The fix changes `apps/api`. What happens in the cluster when it is merged, without anyone running a command?
+
+<details><summary>Answer</summary>
+
+`deploy-api` builds the image (`ghcr.io/.../api:<sha>`), the deploy bot opens a pull request with the new tag, the 7
+checks run, auto-merge merges it, Argo CD sees the commit: the `migrate` hook runs (nothing to do), then the api and the
+worker roll over to the new image. The api's PDB and `maxUnavailable: 0` keep it answering; the worker's messages in
+flight come back after the visibility timeout and are tagged by the new worker.
+
+</details>

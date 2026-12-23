@@ -58,7 +58,6 @@ def create_app(settings: Settings) -> FastAPI:
     install_error_handlers(app)
     app.add_middleware(
         RequestMiddleware,
-        routes=app.router.routes,
         trusted_proxies=settings.trusted_proxy_cidrs,
     )
     return app
