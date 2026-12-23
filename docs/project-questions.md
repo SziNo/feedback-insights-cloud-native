@@ -21,6 +21,7 @@ through the internal Gateway). Phase I ends with a "helpdesk vs Feedback Insight
 6. [Phase E: the app's manifests](#6-phase-e-the-apps-manifests)
 7. [Phase F: the deploy](#7-phase-f-the-deploy)
 8. [Phase G: metrics, the dashboard, the alerts](#8-phase-g-metrics-the-dashboard-the-alerts)
+9. [Phase H: the live test](#9-phase-h-the-live-test)
 
 ## 1. Phase 0: the repository
 
@@ -606,5 +607,32 @@ Running but not ready: the worker's `/readyz` turned 503 after three provider er
 model calls fail: its rights (the worker's role, the inference profile), the model, or the region. The worker's logs
 (the dashboard's logs panel) show the error. A crash loop instead would point at the start check (`SQS_MAX_RECEIVES`
 against the redrive policy) or the database.
+
+</details>
+
+## 9. Phase H: the live test
+
+Notes: "Phase H: the live test"
+
+**9.1** The first sync failed while RDS was still being built. Ten minutes later the secret existed, yet the
+Application stayed `OutOfSync`. Why did Argo CD not try again?
+
+<details><summary>Answer</summary>
+
+An automated sync runs once per new commit. If it fails, Argo CD tries again only as the sync policy's `retry` says,
+and the default (5 tries, a few minutes) was used up before RDS was ready. After that, nothing new happened in git, so
+no new sync started: only a commit, a sync by hand, or a longer `retry` help. Healing (`selfHeal`) is no help either:
+it corrects drift after a sync, it does not repeat a failed one.
+
+**The trap:** phase D's notes predicted the opposite ("fails, then a later sync succeeds"); the live test showed it.
+
+</details>
+
+**9.2** Why is the fix a longer `retry`, and not `limit: -1` (retry for ever)?
+
+<details><summary>Answer</summary>
+
+Twenty minutes covers what a fresh lab waits for (RDS, about 10-15). A real error, a typo in a manifest, would retry
+for ever without end, and the Application would show "retrying" instead of `Failed`: the error would be harder to see.
 
 </details>
