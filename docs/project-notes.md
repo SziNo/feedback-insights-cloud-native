@@ -4918,16 +4918,41 @@ this project (free; whether the teardown should remove it is for the template).
 
 ### H12: the bill
 
-To be checked the next day in Cost Explorer (the data comes with a day's delay):
+Cost Explorer, the next day, for 2026-12-23 (the whole live test: about 3 hours of the lab, from the first apply to the
+end of the teardown):
+
+| Service                  | USD       | What it is                                                                  |
+| ------------------------ | --------- | --------------------------------------------------------------------------- |
+| EC2 - Other              | 0.899     | the NAT gateway (hours and the images through it), EBS volumes, public IPv4 |
+| EC2 - Compute            | 0.282     | the two system nodes and the Karpenter spot nodes                           |
+| EKS                      | 0.187     | the control plane                                                           |
+| **Bedrock**              | **0.132** | the model: 4000 items tagged, the deny test's refused calls cost nothing    |
+| Elastic Load Balancing   | 0.050     | the Gateway's internal NLB                                                  |
+| RDS                      | 0.026     | MySQL `db.t4g.micro`                                                        |
+| VPC                      | 0.010     | the CloudFront VPC origin's network side                                    |
+| ECR, Secrets Manager, S3 | 0.005     | an empty repository, three secrets, the frontend and the state              |
+| **All**                  | **1.59**  |                                                                             |
+
+**Against the estimate:** about 0.41 USD per hour × 3 hours + about 0.15 USD of Bedrock + 0.2-0.4 USD of images
+through the NAT = **1.6-1.8 USD**; the bill is **1.59 USD**, at the low end. Bedrock came out at 0.132 USD, below the
+0.15 USD the dashboard and the logs estimated: the app's prices (`BEDROCK_PRICE_*`) are a little higher than the bill's.
+Phase B's first estimate for the tagging (0.42 USD, scaled from the app's 500-row eval) was almost three times too high.
+
+**The NAT gateway is the biggest item:** EC2 - Other is 57 % of the day. Every image every node pulls (the platform's,
+GHCR's) goes through it, and its hours run from the first to the last minute. A lab that runs longer would look at VPC
+endpoints for ECR and S3, or a NAT instance; for 3 hours it is not worth the complexity.
+
+Cost Explorer can still add late items for a day or two (the EKS line covers less than the cluster's hours): the total
+may grow by cents.
+
+The command (`sort` by the amount needs the tab between the columns: service names have spaces):
 
 ```bash
 aws ce get-cost-and-usage --time-period Start=2026-12-23,End=2026-12-24 --granularity DAILY --metrics UnblendedCost \
   --group-by Type=DIMENSION,Key=SERVICE \
   --query 'ResultsByTime[0].Groups[?to_number(Metrics.UnblendedCost.Amount) > `0.001`].[Keys[0], Metrics.UnblendedCost.Amount]' \
-  --output text | sort -k2 -rn
+  --output text | sort -t$'\t' -k2 -rn
 ```
-
-The estimate it is compared with: about 0.41 USD per hour for about 3 hours of the lab, about 0.15 USD of Bedrock.
 
 ### The live test in numbers
 
@@ -4960,3 +4985,30 @@ What this project found that every project on the template would meet:
 | `external-secrets` in the AppProject's denied namespaces               | an app folder of that name could deploy into the operator's namespace (H2)              |
 | the teardown and the GitHub OIDC provider                              | left behind; on purpose or a gap? (phase B, H11)                                        |
 | the cost guardian's AI summary                                         | still to check whether it ever worked (`estimated: true`); off here                     |
+
+---
+
+## Phase I: the wrap-up
+
+### What was done
+
+- **The bill** went into H12: 1.59 USD for the whole live test, within the estimate.
+- **The README** (rewritten in the H wrap-up) got the measured cost.
+- **The template's list** is in "Phase H, To the template": eight points, brought over in the template's own pull
+  request, together with the link to this project in the template's README.
+- **Left for a next run** (not run live, so not written as done): an `app-check.sh` that runs the checks of the README's
+  step 7 in one command; the dead-letter alert seen firing (H10 stopped before the five receives).
+
+### What this project showed, against the helpdesk project
+
+| Question                      | Helpdesk                                                      | Feedback Insights                                                            |
+| ----------------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Who changes the cluster       | a pipeline (GitHub Actions → CodeBuild in the VPC, `kubectl`) | Argo CD inside the cluster; the CI only writes a commit                      |
+| A rollback                    | the pipeline again, or `kubectl rollout undo` by hand         | `git revert` of the bot's commit                                             |
+| Rights outside the cluster    | a deploy role with an EKS access entry, a namespace Role      | none                                                                         |
+| The migration                 | a Job the pipeline ran before the rollout                     | a Sync hook in wave -1, kept by Argo CD on every sync                        |
+| Account-specific values       | filled in at deploy time (CodeBuild knew the account)         | Secrets Manager under fixed names, External Secrets; the image on GHCR       |
+| A hand edit in the cluster    | stays until the next deploy                                   | undone by Argo CD (`selfHeal`) or External Secrets, at once                  |
+| The first deploy in a new lab | the pipeline ran when asked                                   | the first sync waits for Terraform's resources: it needs a `retry` (H2)      |
+| An outside paid service       | none                                                          | Bedrock: Pod Identity, a queue and a dead-letter queue, a cost panel, alerts |
+| The bill of the live test     | about 1.00 USD                                                | 1.59 USD (RDS, Bedrock, a longer test)                                       |
