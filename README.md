@@ -12,7 +12,7 @@ application was built by Claude Code in its own repository, [feedback-insights](
 
 > **Status:** built and tested live (phase H, 2026-12-23): the walkthrough below ran on AWS, from an empty account to
 > 4000 items tagged by the model, a load test, a node killed under traffic, and back to an empty account. The three
-> problems the live test found are fixed (the notes, "Phase H").
+> problems the live test found are fixed (the notes, "Phase H"). The whole test cost 1.59 USD.
 
 | Part          | Stack                                                                                                     |
 | ------------- | --------------------------------------------------------------------------------------------------------- |
@@ -222,7 +222,7 @@ Each build makes new ones; none is in git or in your files:
 The teardown switches the GitHub CI off, deletes Argo CD's applications first (otherwise they would recreate what is
 deleted next), then the app root (RDS, CloudFront, the queues, the secrets), Karpenter's nodes, the Gateway, the
 platform, the infra and the state bucket, and checks what could still cost money. "The tagging API still lists N
-resources" right after it is normal. Check the bill the next day (the notes, "H12": a Cost Explorer command).
+resources" right after it is normal. The live test's bill for the day: **1.59 USD** (Bedrock 0.13 of it; the notes, "H12").
 
 ## When something goes wrong
 

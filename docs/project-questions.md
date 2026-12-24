@@ -22,6 +22,7 @@ through the internal Gateway). Phase I ends with a "helpdesk vs Feedback Insight
 7. [Phase F: the deploy](#7-phase-f-the-deploy)
 8. [Phase G: metrics, the dashboard, the alerts](#8-phase-g-metrics-the-dashboard-the-alerts)
 9. [Phase H: the live test](#9-phase-h-the-live-test)
+10. [Phase I: the wrap-up, helpdesk vs Feedback Insights](#10-phase-i-the-wrap-up-helpdesk-vs-feedback-insights)
 
 ## 1. Phase 0: the repository
 
@@ -724,5 +725,54 @@ Every call failed with `AccessDeniedException`; the app did not retry inside the
 message back to the queue; after three such errors in a row the worker reported itself not ready (`/readyz` 503).
 Retrying a missing right a few seconds later changes nothing, it only burns time and calls; throttling would be
 retried. The queue still tries the message again later (up to 5 receives), in case the right comes back.
+
+</details>
+
+**9.11** The live test cost 1.59 USD, and 57 % of it was "EC2 - Other". What is in that line, and what would you change
+if the lab ran for a week?
+
+<details><summary>Answer</summary>
+
+Mostly the NAT gateway: its hours, and the gigabytes of images every node pulls through it; also the EBS volumes and
+public IPv4 addresses. For a week: VPC endpoints for ECR and S3 (image layers stay inside AWS), fewer image pulls
+(fewer, longer-lived nodes), or a NAT instance instead of the managed gateway. For three hours none of that pays off.
+
+</details>
+
+## 10. Phase I: the wrap-up, helpdesk vs Feedback Insights
+
+Notes: "Phase I: the wrap-up"
+
+**10.1** A teammate asks: "what did GitOps actually change for us, compared with the helpdesk's pipeline?" Give the
+three biggest differences.
+
+<details><summary>Answer</summary>
+
+Nothing outside the cluster can change it (the CI has no right on it; a stolen CI credential can only open a pull
+request). Git is the whole truth: a rollback is a `git revert`, and a hand edit in the cluster is undone at once. And the
+order of a deploy (secrets, migration, code) is written in the manifests and kept by Argo CD on every sync, not by a
+script someone runs.
+
+</details>
+
+**10.2** And what did GitOps cost?
+
+<details><summary>Answer</summary>
+
+Everything in git is public here, so every account-specific value needed another way in (Secrets Manager under fixed
+names, GHCR for the image). The new tag needs a bot that can open a pull request that runs the checks (a GitHub App).
+The first sync of a fresh lab waits for Terraform's resources, so it needs a long `retry`. And a change reaches the
+cluster up to three minutes later (polling, no webhook into a closed cluster).
+
+</details>
+
+**10.3** What did calling a paid AI model add to the platform's side, beyond the app's code?
+
+<details><summary>Answer</summary>
+
+Rights without a key (Pod Identity, only the worker, only one model through one inference profile); a queue with a
+dead-letter queue, so a slow or failing model never holds a web request and a failing item ends up visible; the
+worker's readiness turning red when the model keeps failing; a cost panel and alerts on the model's retries and the
+dead-letter queue; and PII masking before any text leaves.
 
 </details>
