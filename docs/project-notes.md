@@ -5012,3 +5012,10 @@ What this project found that every project on the template would meet:
 | The first deploy in a new lab | the pipeline ran when asked                                   | the first sync waits for Terraform's resources: it needs a `retry` (H2)      |
 | An outside paid service       | none                                                          | Bedrock: Pod Identity, a queue and a dead-letter queue, a cost panel, alerts |
 | The bill of the live test     | about 1.00 USD                                                | 1.59 USD (RDS, Bedrock, a longer test)                                       |
+
+## Frozen (2026-12-31)
+
+The project is finished as it was tested live. The template kept improving after it (with Dishpatch, the AIOps
+platform's project: outside outages, an internal Gateway's smoke test, `ui.sh urls`, the deploy bot's guide, and
+more); those changes are not merged here, because a merge is only honest with a new live test after it. The README's
+"Frozen" note says so and how to bring it up to date. Nothing else changed.
