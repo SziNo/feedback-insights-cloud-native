@@ -61,6 +61,9 @@ variable "karpenter_node_pool" {
     instance_categories = list(string)
     cpu_limit           = number
     memory_limit_gi     = number
+    # Sizes Karpenter may NOT launch. A medium takes 17 pods (the VPC CNI's limit), and the DaemonSets take about
+    # 6 of them: with many small pods per node add "medium" (Timeledger's live test: 14 pods on a medium).
+    excluded_instance_sizes = optional(list(string), ["nano", "micro", "small"])
   })
 }
 
@@ -123,12 +126,15 @@ variable "enable_gitops" {
 }
 
 variable "gitops" {
-  description = "Argo CD chart version, and the git repo, branch and folder it syncs the project's Application manifests from (used only if enable_gitops = true)."
+  description = "Argo CD chart version, the git repo, branch and folder it syncs the project's Application manifests from, and the project's own namespaces no app may deploy into (used only if enable_gitops = true)."
   type = object({
     argo_cd_chart_version = string
     repo_url              = string
     revision              = string
     path                  = string
+    # Namespaces a project adds outside the platform (e.g. "external-secrets", installed by the project's own
+    # Terraform): denied to every app like the platform's own. Optional: [] when left out.
+    extra_denied_namespaces = optional(list(string), [])
   })
 
   validation {

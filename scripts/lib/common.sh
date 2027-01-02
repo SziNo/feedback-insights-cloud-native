@@ -69,22 +69,53 @@ cost_guardian_installed() {
   jq -e '(.resources // []) | length > 0' "$TF_DIR/account/terraform.tfstate" > /dev/null 2>&1
 }
 
-# tf_apply <root>: plan to a file, show it, ask, then apply EXACTLY that plan (no auto-approve)
+# A failed apply whose output shows that a server outside our code did not answer (a chart, a provider or an image
+# download; an AWS endpoint): worth a second try, the code is not wrong. Not "context deadline exceeded": Helm says
+# that when ITS OWN wait for the pods runs out, which is a real problem in the cluster.
+TRANSIENT_ERRORS='(50[234] (Service Unavailable|Bad Gateway|Gateway Time-?out)|i/o timeout|TLS handshake timeout|connection reset by peer|connection refused|no such host|Client\.Timeout exceeded|Error locating chart|failed to fetch|unexpected EOF|RequestLimitExceeded|Throttling|ThrottlingException)'
+
+# tf_apply <root>: plan to a file, show it, ask, then apply EXACTLY that plan (no auto-approve). When the apply fails
+# because of an outside server (TRANSIENT_ERRORS), it offers to try again: a new plan (the old one is stale after a
+# partial apply), shown and asked like the first. Everything the failed apply made stays; Terraform does not make it
+# twice (the Dishpatch live session, 2026-12-30: GitHub's download servers answered 503 for a few minutes).
 tf_apply() {
-  local root=$1 code
-  log "terraform plan: $root"
-  set +e
-  tf "$root" plan -input=false -detailed-exitcode -out=tfplan
-  code=$?
-  set -e
-  case $code in
-    0) info "$root: no changes"; rm -f "$TF_DIR/$root/tfplan"; return 0 ;;
-    2) ;; # there are changes
-    *) fail "terraform plan failed in $root" ;;
-  esac
-  confirm "Apply this plan to $root?" || fail "stopped by you: nothing was applied in $root"
-  tf "$root" apply -input=false tfplan
-  rm -f "$TF_DIR/$root/tfplan"
+  local root=$1 code log
+  while true; do
+    log "terraform plan: $root"
+    set +e
+    tf "$root" plan -input=false -detailed-exitcode -out=tfplan
+    code=$?
+    set -e
+    case $code in
+      0) info "$root: no changes"; rm -f "$TF_DIR/$root/tfplan"; return 0 ;;
+      2) ;; # there are changes
+      *) fail "terraform plan failed in $root" ;;
+    esac
+    confirm "Apply this plan to $root?" || fail "stopped by you: nothing was applied in $root"
+
+    log=$(mktemp)
+    set +e
+    tf "$root" apply -input=false tfplan 2>&1 | tee "$log"
+    code=${PIPESTATUS[0]}
+    set -e
+    rm -f "$TF_DIR/$root/tfplan"
+    if [ "$code" -eq 0 ]; then
+      rm -f "$log"
+      return 0
+    fi
+
+    if grep -qE "$TRANSIENT_ERRORS" "$log"; then
+      rm -f "$log"
+      warn "the apply of $root failed because a server outside this code did not answer (see above): not a code error."
+      warn "Check that nothing was left half-made first: a Helm release with a failed status that is not in the"
+      warn "state blocks the next try (helm list -A -a; terraform -chdir=terraform/$root state list | grep helm_release)."
+      confirm "Wait a minute, then plan $root again and ask before applying?" || fail "stopped by you after a failed apply of $root"
+      sleep 60
+      continue
+    fi
+    rm -f "$log"
+    fail "terraform apply failed in $root"
+  done
 }
 
 # ---------- The CI copy of the infra tfvars ----------
@@ -95,8 +126,41 @@ INFRA_TFVARS_FILE="$TF_DIR/infra/terraform.tfvars"
 
 tfvars_hash() { sha256sum "$INFRA_TFVARS_FILE" | cut -d ' ' -f 1; }
 
+# gh_repo: owner/name of this checkout's repository, read from the `origin` remote (your copy: the README clones it
+# as origin, a template you take changes from is a second remote). Not `gh repo view`: with two remotes, gh picks
+# one by its own rules (a remote named upstream first) or refuses ("multiple remotes detected"), and
+# `gh repo set-default` helps only the folder it was run in (the AIOps template's and Dishpatch's live tests: a
+# variable written into the upstream template). GH_REPO, if you set it, wins.
+gh_repo() {
+  if [ -n "${GH_REPO:-}" ]; then
+    printf '%s\n' "$GH_REPO"
+    return 0
+  fi
+  local url
+  url=$(git -C "$REPO_ROOT" remote get-url origin 2> /dev/null) || fail "this checkout has no origin remote (or set GH_REPO=owner/name)"
+  url=${url%/}
+  url=${url%.git}
+  case $url in
+    git@github.com:*) url=${url#git@github.com:} ;;
+    ssh://git@github.com/*) url=${url#ssh://git@github.com/} ;;
+    https://github.com/*) url=${url#https://github.com/} ;;
+    https://*@github.com/*) url=${url#https://*@github.com/} ;;
+    *) fail "origin is not a GitHub repository: $url (or set GH_REPO=owner/name)" ;;
+  esac
+  [[ "$url" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "cannot read owner/name from origin: $url (or set GH_REPO=owner/name)"
+  printf '%s\n' "$url"
+}
+
+# Every gh command in the scripts goes to this repository, even one without --repo: gh reads GH_REPO itself. Only
+# when origin can be read: a script that never calls gh must not stop because of it.
+if [ -z "${GH_REPO:-}" ] && GH_REPO=$(gh_repo 2> /dev/null); then
+  export GH_REPO
+else
+  [ -n "${GH_REPO:-}" ] || unset GH_REPO
+fi
+
 # gh_variable <name>: a repository variable's value, empty if it is not set
-gh_variable() { gh variable list --json name,value --jq ".[] | select(.name == \"$1\") | .value"; }
+gh_variable() { gh variable list --repo "$(gh_repo)" --json name,value --jq ".[] | select(.name == \"$1\") | .value"; }
 
 # check_ci_tfvars_copy: if CI is connected, warn when its copy of the tfvars is older than the local file.
 # Only a warning: updating the copy stays a deliberate step (./scripts/github-ci-secrets.sh).

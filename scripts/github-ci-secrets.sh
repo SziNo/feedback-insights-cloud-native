@@ -30,7 +30,7 @@ APP_ENV_VARIABLES=(CLOUDFRONT_DISTRIBUTION_ID)
 
 require_tools gh jq git terraform
 require_gh
-REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+REPO=$(gh_repo)
 echo "Repository: $REPO"
 
 # ---------- --disable ----------
