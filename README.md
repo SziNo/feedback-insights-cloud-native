@@ -14,13 +14,18 @@ application was built by Claude Code in its own repository, [feedback-insights](
 > 4000 items tagged by the model, a load test, a node killed under traffic, and back to an empty account. The three
 > problems the live test found are fixed (the notes, "Phase H"). The whole test cost 1.59 USD.
 
-> **Frozen (2026-12-31):** this project is finished as it was tested live on 2026-12-23, on
-> [eks-platform-template](https://github.com/SziNo/eks-platform-template) as it was then. The template has been
-> improved since (a retry on outside outages, a pod-based smoke test of an internal Gateway, `ui.sh urls`, the
-> leftover check of caches and CloudFront, and more: its `docs/notes.md`); those changes are **not merged here**, on
-> purpose: a merge without a new live test would claim more than was checked. To bring it up to date: add the
-> template as `upstream`, `git log --oneline HEAD..upstream/main` shows what is new, merge it in a pull request, then
-> build and test it live again with the walkthrough below.
+> **Two versions, until the next live test (2027-01-02):**
+>
+> | Version                                                                                                            | State                                  | What it is                                                                                                                    |
+> | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+> | [`b319ffe`](https://github.com/SziNo/feedback-insights-cloud-native/tree/b319ffe2819e39c88afd462315a42a71279d8968) | **tested live (2026-12-23), it works** | built, used and torn down on AWS with the walkthrough below (after it only documents, comments and pinned CI actions changed) |
+> | `main`                                                                                                             | **updated, not yet tested live**       | the same application on the platform of [eks-platform-template](https://github.com/SziNo/eks-platform-template) `844c1a9`     |
+>
+> `main` adds: a retry on outside outages, the order of the platform's charts, a smoke test that reaches an internal
+> Gateway, a teardown that removes what EKS leaves behind, `leftovers.sh`, `ui.sh`, Argo CD's own alerts. It was checked
+> offline and by the CI only. To build the tested version instead: `git switch -c tested b319ffe` before step 1. To take
+> the update back on `main`: [docs/project-notes.md](docs/project-notes.md), "Brought up to the template", which also
+> says what the next live test must show.
 
 The deploy bot (the GitHub App that writes a new image tag into git for Argo CD) is explained in the template's guide
 [docs/guides/ci-cd/05-the-deploy-bot.md](https://github.com/SziNo/eks-platform-template/blob/main/docs/guides/ci-cd/05-the-deploy-bot.md).
@@ -83,7 +88,8 @@ terraform/app/                this project's AWS parts: RDS, SQS + DLQ, Bedrock 
 k8s/apps/feedback-insights/   what Argo CD deploys: the api, the worker, the CronJobs, the migration hook,
                               the ExternalSecrets, the PodMonitor, the alert rules, the dashboard
 k8s/jobs/create-admin/        a one-off Job, applied by hand
-scripts/                      apply-all, teardown, cost-estimate, cost-guardian, github-setup, github-ci-secrets
+scripts/                      apply-all, teardown, cost-estimate, cost-guardian, github-setup, github-ci-secrets,
+                              smoke-test, ui, leftovers
 docs/                         the notes, the check questions, the app's history
 ```
 
@@ -115,9 +121,10 @@ done
 
 The `gh api` line prints your copy's OIDC subject: `github_oidc_subject_prefix` in `infra` **and** `app`. Every value is
 explained in the `.example` files; this project's settings: `az_count = 2`, `single_nat_gateway = true`,
-`ecr_repositories = ["api"]` (unused: the image is on GHCR), the Gateway `scheme = "internal"`,
-`enable_observability = true`, **`enable_gitops = true`** with `repo_url` = your copy. In `k8s/apps/feedback-insights`
-and `k8s/jobs/create-admin`, the image name `ghcr.io/szino/...` becomes your own (lowercase).
+`ecr_repositories = []` (none: the image is on GHCR), the Gateway `scheme = "internal"`,
+`enable_observability = true`, **`enable_gitops = true`** with `repo_url` = your copy and
+`extra_denied_namespaces = ["external-secrets"]`. In `k8s/apps/feedback-insights` and `k8s/jobs/create-admin`, the
+image name `ghcr.io/szino/...` becomes your own (lowercase).
 
 ### 2. Repository settings and the deploy bot (once)
 
@@ -164,8 +171,9 @@ kubectl -n feedback-insights get externalsecrets,jobs,pods
 ```
 
 Expected: the three ExternalSecrets `SecretSynced`, the `migrate` Job `Complete`, 2 `api` pods on two nodes, 1
-`worker`, all `1/1`. The first sync may wait for RDS (up to about 20 minutes of retries). If it says `Failed` after
-that: `kubectl -n argocd patch application feedback-insights --type merge -p '{"operation":{"sync":{}}}'`.
+`worker`, all `1/1`. The first sync waits for RDS: a failed one is tried again every 3 minutes, without a limit, and
+`apply-all.sh` asks the ExternalSecrets to read their secrets again after the app root. To start a sync at once:
+`kubectl -n argocd patch application feedback-insights --type merge -p '{"operation":{"sync":{}}}'`.
 
 ### 5. The first admin and the frontend
 
@@ -228,6 +236,7 @@ Each build makes new ones; none is in git or in your files:
 ```bash
 ./scripts/teardown.sh                 # 19m52s in the live test
 ./scripts/cost-guardian.sh destroy
+./scripts/leftovers.sh                # every kind of resource asked directly: none everywhere
 ```
 
 The teardown switches the GitHub CI off, deletes Argo CD's applications first (otherwise they would recreate what is
@@ -237,14 +246,14 @@ resources" right after it is normal. The live test's bill for the day: **1.59 US
 
 ## When something goes wrong
 
-| Symptom                                                       | Cause, fix                                                                                               |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| the Application `OutOfSync`, nothing past the ExternalSecrets | the first sync ran out of retries while RDS was building: step 4's `patch` starts a new one              |
-| a merged tag, but the old pods still run                      | Argo CD polls git every 3 minutes (no webhook: the cluster is closed): wait, or the `refresh` annotation |
-| the Grafana login refused with the app's password             | two different passwords (step 9)                                                                         |
-| a hand edit of a Secret is gone at once                       | External Secrets wrote the source's value back: change it in Terraform, then apply                       |
-| the bot's pull request waits for ever                         | the App is not installed on the repository, or auto-merge is off (`github-setup.sh`)                     |
-| a garbage line in a `terraform.tfvars` (`]633;E;...`)         | VS Code's shell integration got into an appended block: delete the line, append line by line             |
+| Symptom                                                       | Cause, fix                                                                                                      |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| the Application `OutOfSync`, nothing past the ExternalSecrets | RDS is still building, or a secret got its value late: it is retried every 3 minutes; step 4's `patch` asks now |
+| a merged tag, but the old pods still run                      | Argo CD polls git every 3 minutes (no webhook: the cluster is closed): wait, or the `refresh` annotation        |
+| the Grafana login refused with the app's password             | two different passwords (step 9)                                                                                |
+| a hand edit of a Secret is gone at once                       | External Secrets wrote the source's value back: change it in Terraform, then apply                              |
+| the bot's pull request waits for ever                         | the App is not installed on the repository, or auto-merge is off (`github-setup.sh`)                            |
+| a garbage line in a `terraform.tfvars` (`]633;E;...`)         | VS Code's shell integration got into an appended block: delete the line, append line by line                    |
 
 ## The application
 

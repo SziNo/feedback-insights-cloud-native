@@ -23,6 +23,7 @@ through the internal Gateway). Phase I ends with a "helpdesk vs Feedback Insight
 8. [Phase G: metrics, the dashboard, the alerts](#8-phase-g-metrics-the-dashboard-the-alerts)
 9. [Phase H: the live test](#9-phase-h-the-live-test)
 10. [Phase I: the wrap-up, helpdesk vs Feedback Insights](#10-phase-i-the-wrap-up-helpdesk-vs-feedback-insights)
+11. [Brought up to the template](#11-brought-up-to-the-template)
 
 ## 1. Phase 0: the repository
 
@@ -774,5 +775,30 @@ Rights without a key (Pod Identity, only the worker, only one model through one 
 dead-letter queue, so a slow or failing model never holds a web request and a failing item ends up visible; the
 worker's readiness turning red when the model keeps failing; a cost panel and alerts on the model's retries and the
 dead-letter queue; and PII masking before any text leaves.
+
+</details>
+
+## 11. Brought up to the template
+
+**11.1** The template has new commits. Why does `git merge upstream/main` refuse in this repository, while it works in
+Dishpatch?
+
+<details><summary>Answer</summary>
+
+This repository was made with "Use this template": GitHub copied the files into a new first commit, without the
+template's history, so the two repositories have no commit in common and git has nothing to compare both sides with.
+Dishpatch is a clone of its template with the whole history. Here the new changes come as a patch: the difference
+between the template's last taken commit and its `main`, applied with `git apply -3`.
+
+</details>
+
+**11.2** All checks are green after the update. What does that prove, and what does it not?
+
+<details><summary>Answer</summary>
+
+That the code is valid: the formatting, `terraform validate`, the charts rendered with our values, the scripts linted,
+the app's tests. Not that it builds: the order of the charts, the waits, IAM rights, the Gateway from inside the VPC
+and the teardown only show on a real account. That is why the README says "not yet tested live", and names the
+commit that was tested.
 
 </details>

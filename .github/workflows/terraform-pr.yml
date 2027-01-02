@@ -44,10 +44,11 @@ jobs:
         run: terraform fmt -check -recursive -diff terraform
 
       # -backend=false: no state access needed for validate, so no AWS credentials either.
-      # app: the project's own root (RDS, SQS, CloudFront, the worker's role), validated like the template's.
+      # app: a project's own root, if the repository has one (the template has none).
       - name: terraform validate (every root)
         run: |
           for root in bootstrap infra platform account app; do
+            [ -d "terraform/$root" ] || continue
             echo "::group::terraform/$root"
             terraform -chdir="terraform/$root" init -backend=false -input=false
             terraform -chdir="terraform/$root" validate
@@ -57,6 +58,29 @@ jobs:
   # ---------- Our own Helm charts (Karpenter NodePool, Gateway, Argo CD objects): rendered without a cluster ----------
   # The Kubernetes YAML the template ships: our Helm charts, and the examples under k8s/examples/.
   # One job (and one required check) for both: a new job would need a change in the ruleset of every repo.
+  # ---------- The external charts with our values (kube-prometheus-stack, Loki, Alloy, Argo CD ...) ----------
+  # Rendered at the pinned versions: a values key a chart cannot take fails here, not in the middle of an apply.
+  # Not (yet) a required check: it reads the charts' repositories over the network, and a repository's bad day
+  # should not block a pull request. Make it required once it has proved quiet.
+  external-charts:
+    name: external-charts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: helm template (each external chart with our values file)
+        run: .github/scripts/render-external-charts.sh
+
   helm-charts:
     name: helm-charts
     runs-on: ubuntu-24.04
@@ -64,8 +88,8 @@ jobs:
     permissions:
       contents: read
     # `shell: bash` runs every step with -o pipefail: in `kubectl kustomize ... | kubeconform` a failing kustomize
-    # then fails the step. The default shell (bash -e, no pipefail) let it pass with an empty input: a missing file
-    # in k8s/apps went green (phase E, the RDS CA bundle that .gitignore had kept out of git).
+    # then fails the step. The default shell (bash -e, no pipefail) let it pass with an empty input: in the second
+    # project a missing file in k8s/apps went green (the RDS CA bundle that .gitignore had kept out of git).
     defaults:
       run:
         shell: bash
@@ -79,6 +103,8 @@ jobs:
       # The JSON schemas of CRDs (ExternalSecret, HTTPRoute) for kubeconform: the datreeio/CRDs-catalog, pinned to a
       # commit (a moving branch could change what the check accepts). Update: gh api repos/datreeio/CRDs-catalog/commits/main --jq .sha
       CRDS_CATALOG_REF: 949aa8790a8382b195262b7b0655f7c91989fb62
+      # The downloaded schemas, kept between runs (actions/cache below): .github/scripts/kubeconform-dir.sh
+      SCHEMA_CACHE: ${{ github.workspace }}/../kubeconform-schemas
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -117,6 +143,14 @@ jobs:
           echo "${KUBECONFORM_SHA256}  $RUNNER_TEMP/kubeconform.tgz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/kubeconform.tgz" -C "$RUNNER_TEMP" kubeconform
 
+      # The schemas of THIS Kubernetes version and CRD catalog commit: downloaded once, then read from the cache.
+      # A new version or catalog commit is a new key, so a new set. Saved only when the job succeeds.
+      - name: kubeconform schemas (cached)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCHEMA_CACHE }}
+          key: kubeconform-schemas-${{ env.KUBERNETES_VERSION }}-${{ env.CRDS_CATALOG_REF }}
+
       # Every folder under k8s/examples/ is a Kustomize folder: rendered (kubectl is on GitHub's image) and checked
       # against the schemas, so an example cannot silently stop working with the cluster's version.
       - name: k8s examples (kustomize + kubeconform)
@@ -124,20 +158,19 @@ jobs:
           shopt -s nullglob
           for dir in k8s/examples/*/; do
             echo "::group::$dir"
-            kubectl kustomize "$dir" | "$RUNNER_TEMP/kubeconform" -strict -summary -output pretty \
-              -kubernetes-version "$KUBERNETES_VERSION" -schema-location default
+            .github/scripts/kubeconform-dir.sh "$dir"
             echo "::endgroup::"
           done
 
-      # The project's own manifests: what Argo CD deploys (k8s/apps) and the one-off Jobs (k8s/jobs). Their CRDs
-      # (ExternalSecret, HTTPRoute) are checked against the pinned catalog; a kind with no schema anywhere fails.
+      # A project's own manifests: what Argo CD deploys (k8s/apps) and one-off Jobs (k8s/jobs). Empty in the template
+      # (nullglob: no folder, no check). Their CRDs (ExternalSecret, HTTPRoute) are checked against the pinned
+      # catalog; a kind with no schema anywhere fails.
       - name: k8s apps and jobs (kustomize + kubeconform)
         run: |
           shopt -s nullglob
           for dir in k8s/apps/*/ k8s/jobs/*/; do
             echo "::group::$dir"
-            kubectl kustomize "$dir" | "$RUNNER_TEMP/kubeconform" -strict -summary -output pretty \
-              -kubernetes-version "$KUBERNETES_VERSION" -schema-location default \
+            .github/scripts/kubeconform-dir.sh "$dir" \
               -schema-location "https://raw.githubusercontent.com/datreeio/CRDs-catalog/${CRDS_CATALOG_REF}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
             echo "::endgroup::"
           done

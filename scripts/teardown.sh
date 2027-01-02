@@ -7,24 +7,26 @@
 #   2. Argo CD applications deleted     -> (if GitOps is on) Argo CD deletes what it deployed, and cannot recreate it
 #      project namespaces deleted       -> PVCs (EBS CSI deletes the volumes), LoadBalancer Services
 #                                          and routes (the LB controller deletes the load balancers)
-#  2b. terraform destroy app           -> (if the project's root has a state) the project's AWS parts, while
-#                                          what they read still exists: the cluster, the Gateway's NLB (the VPC
-#                                          origin), the VPC (RDS). After step 2, unlike the helpdesk project: with
-#                                          GitOps the app's namespace is Argo CD's, so its Applications go first;
-#                                          before step 4, which deletes the NLB. ~15-25 minutes
+#  2b. terraform destroy app           -> (only if a project's terraform/app has a state) the project's AWS parts,
+#                                          while what they read still exists: the cluster, the Gateway's NLB, the
+#                                          VPC. After step 2 (with GitOps the app's namespace is Argo CD's, so its
+#                                          Applications go first), before step 4, which deletes the NLB
 #   3. Karpenter NodePools deleted      -> wait until Karpenter has terminated its EC2 instances (md 13.4)
 #   4. Gateways deleted                 -> Envoy removes its LoadBalancer Service, the LB controller deletes the
 #                                          NLB AND its security groups: wait until all of them are gone
 #   5. terraform destroy platform       -> the LB controller itself goes only now
 #   6. leftover check                   -> load balancers / Karpenter instances / LB controller security groups
 #                                          would block the VPC delete (security groups: deleted here)
-#   7. terraform destroy infra
+#   7. terraform destroy infra          -> meanwhile, the VPC CNI's network interfaces that a terminated node left
+#                                          behind (unattached, "aws-K8S-...") are deleted: they block the subnets;
+#                                          then EKS's own cluster security group, if such an interface kept EKS from
+#                                          deleting it with the cluster: it blocks the VPC
 #   8. bootstrap: prevent_destroy switched off by a temporary override file, then destroy (bucket emptied)
 #   9. local: kubeconfig entry removed, backend_override.tf copied back (local mode again, backend.hcl stays)
 #  10. report: what still costs money (instances, volumes, NAT gateways, Elastic IPs, load balancers)
 #
-# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes, ~40-50 with the
-# app root: RDS and the CloudFront VPC origin are slow to delete).
+# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes; more with an app
+# root: an RDS instance or a CloudFront VPC origin is slow to delete).
 # Safe to run again after a failure: every step skips what is already gone.
 #
 # Usage:  ./scripts/teardown.sh
@@ -36,7 +38,7 @@ BOOTSTRAP="$TF_DIR/bootstrap"
 # still runs; step 6 waits until their volumes are gone.
 # argocd (phase 9): Terraform deletes it in step 5; its applications are deleted at the start of step 2.
 # The same list (+ argocd) is the AppProject's deny list: terraform/platform/modules/gitops/apps.tf
-# external-secrets: the app root's (terraform/app/external-secrets.tf); its own destroy removes it in step 2b.
+# external-secrets: installed by a project's app root (if any); its own destroy removes it in step 2b.
 KEEP_NAMESPACES="default kube-system kube-public kube-node-lease gateway envoy-gateway-system monitoring argocd external-secrets"
 TEARDOWN_OVERRIDE="$BOOTSTRAP/zz_teardown_override.tf" # *_override.tf: git-ignored
 
@@ -57,9 +59,14 @@ lbc_load_balancers() {
   arns=$(aws elbv2 describe-load-balancers --region "$region" \
     --query 'LoadBalancers[?starts_with(LoadBalancerName, `k8s-`)].LoadBalancerArn' --output text)
   [ -n "$arns" ] || return 0
-  # shellcheck disable=SC2086 # one argument per ARN
-  aws elbv2 describe-tags --region "$region" --resource-arns $arns \
-    --query "TagDescriptions[?Tags[?Key=='elbv2.k8s.aws/cluster' && Value=='$cluster']].ResourceArn" --output text
+  # One ARN at a time: a load balancer deleted between the two calls (exactly what the wait loop waits for) makes
+  # describe-tags fail with LoadBalancerNotFound; one at a time, that one is simply gone, the others still checked.
+  local arn
+  for arn in $arns; do
+    aws elbv2 describe-tags --region "$region" --resource-arns "$arn" \
+      --query "TagDescriptions[?Tags[?Key=='elbv2.k8s.aws/cluster' && Value=='$cluster']].ResourceArn" \
+      --output text 2> /dev/null || true
+  done
 }
 lbc_security_groups() {
   aws ec2 describe-security-groups --region "$region" --filters "Name=tag:elbv2.k8s.aws/cluster,Values=$cluster" \
@@ -122,13 +129,12 @@ if [ "$cluster_exists" = true ]; then
     kubectl -n default delete service "$svc" --timeout=5m
   done
 
-  # ---------- 2b. app: the project's own AWS parts, before anything they read is deleted ----------
-  # The app root READS the cluster, the Gateway's NLB and the VPC (data sources), and builds on them: RDS in the
-  # private subnets, a CloudFront VPC origin on the NLB, an ingress rule on the cluster security group, Pod
-  # Identity associations, the External Secrets operator. So it goes before the Gateways (step 4):
+  # ---------- 2b. app: a project's own AWS parts, before anything they read is deleted ----------
+  # An app root usually READS the cluster, the Gateway's NLB and the VPC (data sources), and builds on them (the
+  # projects so far: RDS in the private subnets, a CloudFront VPC origin on the NLB, Pod Identity associations, the
+  # External Secrets operator). So it goes before the Gateways (step 4):
   #   - its data sources must still find the cluster and the NLB, or its destroy cannot even plan;
-  #   - RDS and the CloudFront VPC origin's network interfaces would block the VPC delete (step 7);
-  #   - a VPC origin pointing at a deleted NLB is a CloudFront error we never want to debug.
+  #   - an RDS instance or a VPC origin's network interfaces would block the VPC delete (step 7).
   app_has_state=false
   if [ -f "$TF_DIR/app/backend.hcl" ] && [ "$bucket_exists" = true ]; then
     tf app init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
@@ -170,7 +176,7 @@ else
   if [ -f "$TF_DIR/app/backend.hcl" ] && [ "$bucket_exists" = true ]; then
     tf app init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
     [ -z "$(tf app state list 2> /dev/null)" ] \
-      || fail "terraform/app still has resources, but the cluster is gone: its data sources cannot plan a destroy (delete them by hand: RDS, CloudFront, then run this again)"
+      || fail "terraform/app still has resources, but the cluster is gone: its data sources cannot plan a destroy (delete them by hand, then run this again)"
   fi
   log "2-4. Cluster $cluster not found: in-cluster cleanup skipped"
 fi
@@ -231,10 +237,47 @@ sgs=$(lbc_security_groups)
 info "no security groups of the LB controller"
 
 # ---------- 7. infra ----------
+# cni_leftovers: the network interfaces the VPC CNI (aws-node) made for a node and could not give back, because the
+# node was gone first: unattached ("available"), described "aws-K8S-<instance>", in THIS project's VPC only. They keep
+# a subnet from being deleted, and Terraform waits 20 minutes on it (Dishpatch, 2026-12-31: one such interface after
+# the system node group's destroy). Nothing else matches: not another project's VPC, not an attached interface.
+cni_leftovers() {
+  local vpc
+  for vpc in $(aws ec2 describe-vpcs --region "$region" --filters "Name=tag:Project,Values=$project" \
+    --query 'Vpcs[].VpcId' --output text 2> /dev/null); do
+    aws ec2 describe-network-interfaces --region "$region" --filters "Name=vpc-id,Values=$vpc" \
+      "Name=status,Values=available" "Name=description,Values=aws-K8S-*" \
+      --query 'NetworkInterfaces[].NetworkInterfaceId' --output text 2> /dev/null
+  done
+}
 if [ "$bucket_exists" = true ]; then
   log "7. terraform destroy: infra (~15 minutes)"
   tf infra init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
-  tf infra destroy -input=false -auto-approve
+  # While Terraform destroys the nodes and then the subnets, a watcher deletes the CNI's left-behind interfaces, and
+  # EKS's cluster security group (eks-cluster-sg-<cluster>-<n>) that EKS could not delete with the cluster while such
+  # an interface still used it (Dishpatch, 2026-12-31: it kept the VPC). The group goes only once nothing uses it, and
+  # only after the cluster is gone (its describe fails), so a running cluster's group is never touched.
+  (
+    while sleep 30; do
+      for eni in $(cni_leftovers); do
+        aws ec2 delete-network-interface --region "$region" --network-interface-id "$eni" > /dev/null 2>&1 \
+          && info "a network interface the VPC CNI left behind was deleted: $eni"
+      done
+      if ! aws eks describe-cluster --region "$region" --name "$cluster" > /dev/null 2>&1; then
+        for sg in $(aws ec2 describe-security-groups --region "$region" \
+          --filters "Name=group-name,Values=eks-cluster-sg-$cluster-*" \
+          --query 'SecurityGroups[].GroupId' --output text 2> /dev/null); do
+          aws ec2 delete-security-group --region "$region" --group-id "$sg" > /dev/null 2>&1 \
+            && info "EKS's cluster security group, left with the cluster, was deleted: $sg"
+        done
+      fi
+    done
+  ) &
+  watcher=$!
+  status=0
+  tf infra destroy -input=false -auto-approve || status=$?
+  kill "$watcher" 2> /dev/null || true
+  [ "$status" -eq 0 ] || fail "terraform destroy infra failed: run this script again (it skips what is gone)"
 else
   log "7. infra: state bucket not found, skipped"
 fi

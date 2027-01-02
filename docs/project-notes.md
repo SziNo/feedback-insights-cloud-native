@@ -5019,3 +5019,79 @@ The project is finished as it was tested live. The template kept improving after
 platform's project: outside outages, an internal Gateway's smoke test, `ui.sh urls`, the deploy bot's guide, and
 more); those changes are not merged here, because a merge is only honest with a new live test after it. The README's
 "Frozen" note says so and how to bring it up to date. Nothing else changed.
+
+## Brought up to the template (2027-01-02)
+
+The platform's files came from the template as it was at `b28010c`. Since then the template learned from the later
+projects (13 commits); this step brings those changes here, **without a live test**. The state that was tested live
+(2026-12-23) is the commit `b319ffe`; the README names both versions until the next live test.
+
+### How, and why not `git merge`
+
+The repository was made with GitHub's "Use this template": its first commit has the template's files, but not its
+history. The two repositories share no commit, so `git merge upstream/main` refuses ("unrelated histories"; the
+"Frozen" note of 2026-12-31 was wrong about that). The first commit is identical to the template's `b28010c`, so a
+three-way merge with that commit as the common ancestor works, and that is what was done here.
+
+The next update takes only what is new in the template since `844c1a9`, as a patch:
+
+```bash
+git remote add upstream https://github.com/SziNo/eks-platform-template.git   # once
+git remote set-url --push upstream DISABLED                                  # never push to the template
+git fetch upstream && git switch -c template-update
+git diff 844c1a9 upstream/main -- . ':!docs' ':!README.md' | git apply -3    # -3: a conflict gets the usual markers
+git rev-parse --short upstream/main                                          # write it here: the next starting point
+```
+
+`docs/` and `README.md` are left out: the template's learning material stays in the template, this repository keeps
+only its own documents. An ordinary squash merge is fine for the pull request: the starting point is written down
+here, not kept in git's history.
+
+### Going back to the tested version
+
+The tested version is the commit `b319ffe` (2026-12-23's live test; after the test only documents, comments and pinned CI actions changed). Nothing is lost:
+it stays in `main`'s history.
+
+- **Only to build it:** `git switch -c tested b319ffe`, then the README's walkthrough from that branch. Argo CD still
+  reads `k8s/apps` from `main`: that folder's manifests are the same in both versions.
+- **To take the update back on `main`:** the update is one squashed commit, so one revert, in a pull request:
+
+```bash
+git switch main && git pull --ff-only && git switch -c back-to-tested
+git log --oneline -5                  # find the update: "Platform brought up to eks-platform-template 844c1a9"
+git revert <its hash>
+```
+
+### What changed
+
+| Part                    | Change                                                                                                                        |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `apply-all.sh`          | a failed apply caused by an outside server can be tried again; every ExternalSecret reads its secret again after the app root |
+| the platform root       | Karpenter, observability and Argo CD wait for the LB controller (its webhook refused Services before it was ready)            |
+| `pod-identity-role`     | waits 20 seconds after a new association, so the first pod already gets its AWS credentials                                   |
+| the ApplicationSet      | a failed sync is retried without a count limit (was 10 tries)                                                                 |
+| the AppProject          | `extra_denied_namespaces`: no app may deploy into `external-secrets`                                                          |
+| Argo CD                 | with observability on: its metrics, and two alerts (an app not synced or not healthy for 30 minutes)                          |
+| Karpenter               | `excluded_instance_sizes` can be set (optional; the default is what it was)                                                   |
+| `smoke-test.sh`         | calls an internal Gateway from a pod, with a timeout                                                                          |
+| `teardown.sh`           | removes the network interfaces the VPC CNI leaves and EKS's own security group, which blocked the VPC's delete                |
+| `leftovers.sh`, `ui.sh` | new: what is left in AWS, asked service by service; Grafana, Argo CD and the addresses                                        |
+| the CI                  | `external-charts` renders every outside chart with our values (not a required check)                                          |
+| ECR                     | `ecr_repositories = []` is allowed now: the unused repository can go                                                          |
+| the frontend            | `minimatch` 11.0.31 (a moderate Dependabot alert; a development dependency)                                                   |
+
+Kept as this project's own in the shared scripts: the app root's checks before the build (the same OIDC subject, an
+internal Gateway, GitOps on), its outputs in the summary, its prices in `cost-estimate.sh`, its required checks in
+`github-setup.sh`, and its resources in the teardown's last report (the SQS queues).
+
+### What the next live test must show
+
+1. `apply-all.sh` from an empty account, with no step by hand between the roots.
+2. The app's first sync passes by itself once RDS is ready, with no `patch` by hand (last time the sync gave up).
+3. `smoke-test.sh` passes with the internal Gateway ("called from a pod").
+4. Prometheus shows `argocd_app_info`, and the rules `ArgoCdAppNotSynced` and `ArgoCdAppUnhealthy` are loaded.
+5. The app itself: the README's walkthrough, the sign-in, a deploy through the bot.
+6. `teardown.sh` runs to the end with no delete by hand, and `leftovers.sh` says none everywhere (the account's GitHub
+   OIDC provider may stay).
+
+After it: the README's table of two versions becomes one line, with the new date and hash.
